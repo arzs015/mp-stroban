@@ -1,3 +1,6 @@
+---
+disabled: true
+---
 # Agent 3 — UI (React/Dyad) & PROMPT (Python)
 
 ## Identitas & Tujuan
