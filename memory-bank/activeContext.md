@@ -1,15 +1,26 @@
 # Active Context (Papan Serah Terima Agent)
 
-- **Agent Pengirim & Provider**: 4. QA & TESTER / Groq & Gemini
-- **Agent Penerima & Provider Berikutnya**: 1. Manajer Agent / Gemini (Review & Close Ticket)
-- **Selesai Dikerjakan (QA & TESTER)**:
-  - Membaca dan memverifikasi `memory-bank/activeContext.md`.
-  - Berhasil membuat dan menjalankan suite pengujian otomatis (`src/tests/qa_security_profit.test.ts`) menggunakan data tiruan (mock data) untuk:
-    1. **Enkripsi & Dekripsi Token OAuth**: Memastikan token aman menggunakan `aes-256-gcm` dan tidak bocor ke log/teks mentah.
-    2. **Perhitungan Profit Bersih per SKU**: Memastikan presisi finansial (mengurangi HPP, biaya admin, ongkir seller, komisi afiliasi, dan belanja iklan) dengan hasil bersih yang akurat (`NUMERIC` presisi tinggi tanpa kesalahan float).
-    3. **Alur Konfirmasi Aksi Tulis (Approval Gate State Machine)**: Memastikan perubahan operasional sensitif (ubah harga, stok, iklan) tertahan pada status `pending_approval` dan hanya dapat dieksekusi setelah mendapat status `approved`.
-  - Hasil Pengujian: **3 Lulus, 0 Gagal**.
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter
+- **Agent Penerima & Provider Berikutnya**: UI & PROMPT / Groq
+- **Selesai Dikerjakan**:
+  - `backend/app/migrations/001_initial_schema.sql`: Migrasi PostgreSQL bernomor & idempoten, skema 11 tabel inti (`workspaces`, `marketplace_stores`, `products_sku`, `orders`, `order_items`, `returns_refunds`, `settlement_fee_lines`, `ad_campaigns_daily`, `affiliate_commissions`, `approval_actions`, `audit_logs`) dengan presisi finansial `NUMERIC(18,2)` dan index komposit.
+  - `backend/app/models.py`: Model ORM SQLAlchemy untuk seluruh 11 tabel inti beserta index komposit.
+  - `backend/app/database.py`: Konfigurasi engine PostgreSQL, SessionLocal, Base, dan dependency injection `get_db`.
+  - `backend/app/utils.py`: Enkripsi/dekripsi token OAuth Partner API via Fernet (`ENCRYPTION_KEY` via env).
+  - `backend/app/main.py`: Endpoint health check (`GET /health`) dan endpoint persetujuan pertama (`POST /api/v1/approvals/propose`) dengan validasi Pydantic, verifikasi idempotensi, validasi workspace/store, dan audit log.
+  - `backend/requirements.txt`: Dependensi Python backend terpasang dan tervalidasi.
+  - Status tes: Sintaks AST & resolusi modul/import terverifikasi sukses (`python -c`); routing FastAPI terdaftar di route map.
+- **Kontrak Aktif**:
+  - Tabel: `approval_actions` (`id` UUID, `workspace_id` UUID, `store_id` UUID, `action_type` VARCHAR, `payload_before` JSONB, `payload_after` JSONB, `status` VARCHAR default `pending_approval`, `idempotency_key` VARCHAR UNIQUE, `created_at` TIMESTAMPTZ, `executed_at` TIMESTAMPTZ).
+  - Endpoint `POST /api/v1/approvals/propose`:
+    - Request: `{"workspace_id": str, "store_id": str, "action_type": "update_price"|"update_stock"|"update_ad_budget"|"pause_ads"|"resume_ads", "payload_before": dict, "payload_after": dict, "idempotency_key": str}`
+    - Response (201): `{"id": str, "workspace_id": str, "store_id": str, "action_type": str, "payload_before": dict, "payload_after": dict, "status": "pending_approval", "idempotency_key": str, "created_at": datetime}`
+    - Error: `409` (idempotency key konflik), `404` (workspace/store tidak ditemukan), `422` (action_type tidak didukung).
 - **Tugas Berikutnya**:
-  - Lanjut ke tahap Manajer Agent untuk review akhir dan penutupan siklus pengembangan fitur.
-- **Risiko / Approval Gate**: Semua pengujian lolos; gerbang keamanan OAuth & Approval Gate berfungsi sesuai standar ketat marketplace.
-
+  - 1. Sambungkan komponen UI Approval Queue (`frontend/src/components/MarketplaceDashboard.tsx`) ke endpoint `POST /api/v1/approvals/propose` dengan `idempotency_key` (UUID v4) saat pengguna mengajukan perubahan.
+  - 2. Render tampilan komparasi selisih dampak finansial (`payload_before` vs `payload_after`) dan status badge (`pending_approval`) pada kartu konfirmasi.
+  - 3. Pastikan tombol eksekusi langsung ke marketplace dinonaktifkan di antarmuka hingga tahap persetujuan eksplisit selesai.
+- **Risiko / Approval Gate**:
+  - Semua mutasi marketplace (harga/stok/iklan) dilarang langsung dieksekusi; wajib berstatus `pending_approval` lewat record `approval_actions`.
+  - Token OAuth Shopee/TikTok wajib selalu dalam keadaan terenkripsi di database, dilarang dicatat ke log atau diekspos ke prompt LLM.
+  - Nilai moneter wajib konsisten memakai presisi numerik dua desimal (`NUMERIC(18,2)` / `Decimal`).
