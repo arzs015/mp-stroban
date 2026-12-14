@@ -1,7 +1,7 @@
 # Project Brief
 
 ## Visi Produk
-Membangun aplikasi manajemen marketplace **Shopee** dan **TikTok Shop** (terinspirasi alur kerja konektor MCP dan analitik seller seperti SanasiniAI) dengan fitur inti:
+Membangun aplikasi manajemen marketplace **Shopee** dan **TikTok Shop** dengan fitur inti:
 - Koneksi multi-toko melalui OAuth resmi Shopee dan TikTok Shop (tanpa menyimpan password seller).
 - Pembacaan pesanan, retur, produk, stok, harga, promosi, ulasan, afiliasi, Shopee Ads, dan TikTok GMV Max.
 - Perhitungan profit bersih per SKU setelah biaya marketplace, ongkir penjual, afiliasi, dan iklan.
