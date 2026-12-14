@@ -5,13 +5,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from backend.app.main import app, ALLOWED_ACTION_TYPES
-from backend.app.database import get_db
-from backend.app.models import Base, Workspace, MarketplaceStore, ApprovalAction, AuditLog
-from backend.app.utils import encrypt_token
+from app.main import app, ALLOWED_ACTION_TYPES
+from app.database import get_db
+from app.models import Base, Workspace, MarketplaceStore, ApprovalAction, AuditLog
+from app.utils import encrypt_token
 
 # Use temp file DB so concurrent connections from TestClient threads can see it.
-SQLALCHEMY_DATABASE_URL = "sqlite:///./backend/tests/test_db_tmp.db"
+SQLALCHEMY_DATABASE_URL = "sqlite:///./test_db_tmp.db"
 
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False}

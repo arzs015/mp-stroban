@@ -67,10 +67,12 @@ def test_approval_gate_blocks_expired_approval():
 
 def test_db_pending_approval_cannot_be_executed_without_status_change(db_session):
     """Integration with real DB model: A freshly proposed record in DB must stay pending_approval."""
-    from backend.app.models import ApprovalAction
+    from app.models import ApprovalAction
+    WorkspaceModel = __import__('app.models', fromlist=['Workspace']).Workspace
+    StoreModel = __import__('app.models', fromlist=['MarketplaceStore']).MarketplaceStore
     record = ApprovalAction(
-        workspace_id=str(db_session.query(__import__('backend.app.models', fromlist=['Workspace']).Workspace).first().id),
-        store_id=str(db_session.query(__import__('backend.app.models', fromlist=['MarketplaceStore']).MarketplaceStore).first().id),
+        workspace_id=str(db_session.query(WorkspaceModel).first().id),
+        store_id=str(db_session.query(StoreModel).first().id),
         action_type="update_price",
         payload_before={"price": 100000},
         payload_after={"price": 120000},

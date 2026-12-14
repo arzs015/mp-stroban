@@ -4,8 +4,8 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from backend.app.database import Base
-from backend.app.models import Workspace, MarketplaceStore
+from app.database import Base
+from app.models import Workspace, MarketplaceStore
 
 # SQLite in-memory database with StaticPool for test isolation
 SQLALCHEMY_DATABASE_URL = "sqlite:///:memory:"

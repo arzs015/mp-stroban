@@ -2,7 +2,7 @@ import pytest
 import uuid
 from decimal import Decimal
 
-from backend.app.profit import calculate_sku_net_profit
+from app.profit import calculate_sku_net_profit
 
 def test_calculation_standard_case():
     result = calculate_sku_net_profit(

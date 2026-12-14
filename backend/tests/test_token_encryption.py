@@ -1,5 +1,5 @@
 import pytest
-from backend.app.utils import encrypt_token, decrypt_token
+from app.utils import encrypt_token, decrypt_token
 
 def test_oauth_token_encryption_roundtrip():
     raw_token = "shopee_partner_oauth_live_live_token_secret_987654321"
