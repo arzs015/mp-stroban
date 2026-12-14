@@ -1,3 +1,6 @@
+---
+disabled: true
+---
 # Agent 4 — QA & TESTER (`pytest`, Keamanan & Regresi)
 
 ## Identitas & Tujuan
