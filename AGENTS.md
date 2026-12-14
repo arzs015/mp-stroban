@@ -1,6 +1,6 @@
 # AGENTS.md — Orkestrasi Multi-Agent Cline + Dyad (Python Backend + React UI)
 
-Dokumen ini menjadi peta kerja utama untuk membangun aplikasi manajemen marketplace bergaya SanasiniAI (konektor MCP dan dashboard operasional untuk **Shopee** serta **TikTok Shop**) menggunakan **Cline di VS Code** dan **Dyad** dalam satu repositori monorepo.
+Dokumen ini menjadi peta kerja utama untuk membangun aplikasi manajemen marketplace Stroban (konektor MCP dan dashboard operasional untuk **Shopee** serta **TikTok Shop**) menggunakan **Cline di VS Code** dan **Dyad** dalam satu repositori monorepo.
 
 ## Pembagian Folder (Anti-Bentrok Cline vs Dyad)
 
