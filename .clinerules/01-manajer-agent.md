@@ -1,3 +1,6 @@
+---
+disabled: true
+---
 # Agent 1 — Manajer Agent (Arsitek & Koordinator)
 
 ## Identitas & Tujuan
