@@ -1,20 +1,17 @@
 # Active Context (Papan Serah Terima Agent)
 
-- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
+- **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
 - **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (Plan Mode) atau UI & PROMPT / Groq & Gemini (bersama Dyad)
 - **Selesai Dikerjakan**:
-  - `backend/.venv`: Virtual environment Python aktif dan seluruh dependensi (`pytest`, `httpx`, `fastapi`, `sqlalchemy`, `cryptography`, dll.) terinstal serta tervalidasi.
-  - Audit QA Akhir Sprint 2:
-    1. **Validasi Branding & Direktori**: Tidak ada sisa string atau path bernuansa `sanasini` di seluruh repositori (`frontend/`, `backend/prompts/`, dll.); seluruh penamaan merek konsisten menggunakan **"Stroban"** ("Stroban Commerce AI").
-    2. **Pencocokan Kontrak Endpoint Frontend vs Backend**:
-       - Endpoint yang aktif di backend: `GET /health`, `POST /api/v1/approvals/propose`.
-       - Endpoint list yang dipanggil `frontend/stroban-ui/src/lib/api.ts` (`GET /api/v1/stores/connections`, `GET /api/v1/approvals`, `POST /api/v1/approvals/{id}/approve`, `POST /api/v1/approvals/{id}/cancel`) diatasi dengan mekanisme `isDemoMode()` / fallback di client dan siap diimplementasikan di backend pada Sprint berikutnya.
-    3. **Audit Keamanan OAuth Token & Prompt**:
-       - Token OAuth (Shopee & TikTok) terenkripsi Fernet di database, tidak pernah bocor ke plaintext log atau respons API.
-       - Modul prompt di `backend/prompts/` secara tegas melarang model AI mengeklaim perubahan berhasil sebelum backend mengembalikan status `executed`.
-    4. **Status Tes Otomatis**: **20 dari 20 pengujian otomatis (`100% passed`)** sukses dijalankan via `pytest` di dalam `backend/.venv` dengan mock database & SQLite in-memory (tanpa menyentuh toko produksi).
+  - Panel chat analitik Stroban di `frontend/stroban-ui/src/components/dashboard/assistant-chat.tsx` memanggil `apiClient.askAssistant()` ke endpoint `POST /api/v1/assistant/chat`; pertanyaan cepat mencakup SKU rugi minggu ini, iklan boros tanpa penjualan, usulan harga/stok/budget.
+  - Usulan AI ditampilkan sebagai kartu konfirmasi `pending_approval` dengan perbandingan nilai lama vs nilai baru, masa berlaku, dan tombol Setujui & Terapkan / Batalkan; demo tidak pernah memalsukan status `executed`.
+  - `apiClient.askAssistant(messages)` di `frontend/stroban-ui/src/lib/api.ts` dengan mapping usulan ke `pending_approval` dan fallback demo yang ditandai `isDemo`.
+  - Label UI baru disimpan di dictionary i18n (`id`, `en`, `zh`) dengan nama merek **Stroban**; build frontend `npm run build` sukses (1726 modules transformed).
+  - Prompt `backend/prompts/analyst.md`, `ads_auditor.md`, `action_proposer.md` selaras dengan tool `read_sku_profit`, `read_ad_burn`, `propose_write_action`, `execute_approved_action` (tanggal & mata uang, fakta vs asumsi, larangan klaim `executed` sebelum backend).
+  - Status tes: `pytest backend/tests/` **20 passed**; tidak ada file Python di luar `backend/prompts/` yang diubah.
 - **Kontrak Aktif**:
   - Tabel: `approval_actions` (`id` UUID, `workspace_id` UUID, `store_id` UUID, `action_type` VARCHAR, `payload_before` JSON, `payload_after` JSON, `status` VARCHAR default `pending_approval`, `idempotency_key` VARCHAR UNIQUE, `created_at` TIMESTAMPTZ, `executed_at` TIMESTAMPTZ).
+  - Endpoint asisten `POST /api/v1/assistant/chat`: request `{messages: [{role, content}]}`; response `{message, dateRange?, currency?, facts?, assumptions?, proposedActions[], isDemo}`. Usulan AI selalu masuk sebagai kartu `pending_approval` sebelum `proposeApproval`/`approveApproval`/`cancelApproval` menangani state machine.
   - Endpoint `POST /api/v1/approvals/propose`:
     - Request: `{"workspace_id": str, "store_id": str, "action_type": str, "payload_before": dict, "payload_after": dict, "idempotency_key": str}`
     - Response (201): objek `ApprovalActionResponse` berstatus `pending_approval`.
