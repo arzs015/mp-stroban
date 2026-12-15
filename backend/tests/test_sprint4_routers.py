@@ -102,6 +102,55 @@ def test_openapi_exposes_all_required_routes():
         assert required in paths, f"route hilang dari /docs: {required}"
 
 
+def test_startup_lifespan_creates_tables_on_fresh_sqlite(monkeypatch, tmp_path):
+    """Startup (lifespan) membuat semua tabel pada SQLite baru yang kosong."""
+    import app.main as main_mod
+    from sqlalchemy import create_engine, inspect
+    from sqlalchemy.orm import sessionmaker
+
+    db_path = (tmp_path / "fresh_startup.db").as_posix()
+    fresh_engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}
+    )
+    monkeypatch.setattr(main_mod, "engine", fresh_engine)
+
+    # `with TestClient(...)` menjalankan lifespan -> create_all pada engine baru.
+    with TestClient(main_mod.app) as client:
+        assert client.get("/health").status_code == 200
+
+    tables = set(inspect(fresh_engine).get_table_names())
+    assert "marketplace_stores" in tables
+    assert {
+        "workspaces",
+        "products_sku",
+        "orders",
+        "approval_actions",
+        "audit_logs",
+    } <= tables
+
+    # Startup kedua harus idempoten: tidak error dan data yang ada tetap utuh.
+    Session = sessionmaker(bind=fresh_engine)
+    session = Session()
+    session.add(Workspace(name="Persisted Across Restart"))
+    session.commit()
+    session.close()
+
+    with TestClient(main_mod.app) as client:
+        assert client.get("/health").status_code == 200
+
+    session = Session()
+    try:
+        assert (
+            session.query(Workspace)
+            .filter_by(name="Persisted Across Restart")
+            .count()
+            == 1
+        )
+    finally:
+        session.close()
+        fresh_engine.dispose()
+
+
 def test_shopee_oauth_callback_encrypts_tokens(monkeypatch):
     import app.oauth_router as oauth
 

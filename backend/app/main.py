@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Dict
 
@@ -5,7 +6,23 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from .database import Base, engine
+
+# Import modul models mendaftarkan SELURUH tabel SQLAlchemy ke
+# Base.metadata (termasuk marketplace_stores) sebelum startup berjalan.
 from .models import ApprovalAction
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup: buat tabel yang belum ada pada database yang dipakai.
+
+    `create_all` bersifat idempotent — tabel yang sudah ada dibiarkan,
+    sehingga database SQLite lokal baru (mis. stroban_dev.db) langsung
+    siap dipakai tanpa langkah pembuatan tabel manual.
+    """
+    Base.metadata.create_all(bind=engine)
+    yield
 
 
 app = FastAPI(
@@ -13,6 +30,7 @@ app = FastAPI(
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+    lifespan=lifespan,
 )
 
 # Frontend (Dyad/Vite) berjalan di origin berbeda saat pengembangan lokal.
