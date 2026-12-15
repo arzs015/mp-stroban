@@ -328,14 +328,156 @@ def test_tiktok_sync_idempotent_and_secret_safe(sync_client, monkeypatch, caplog
     db.close()
 
 
+def _expected_tiktok_sign(secret, path, params, body_bytes=b""):
+    """Rumus sign TikTok v202309+: hmac_sha256(secret, secret+base+secret).
+
+    base = path + "".join(f"{k}{params[k]}" for k sorted) + body;
+    parameter ``sign`` dan ``access_token`` selalu dikecualikan.
+    """
+    signed = {k: v for k, v in params.items() if k not in ("sign", "access_token")}
+    query = "".join(f"{k}{signed[k]}" for k in sorted(signed))
+    base = f"{path}{query}{body_bytes.decode('utf-8', 'replace') if body_bytes else ''}"
+    return hmac.new(str(secret).encode(), f"{secret}{base}{secret}".encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
+    sync_client, monkeypatch, caplog
+):
+    """Tanpa cipher: auto-resolve via GET /authorization/202309/shops, simpan, lanjut sync.
+
+    Mengunci: URL + header (x-tts-access-token, Content-Type) + query
+    (app_key/timestamp/sign saja, tanpa shop_cipher) pada panggilan GET;
+    rumus sign v202309+ secret-wrapped; cipher toko pertama tersimpan ke
+    store_name format "TikTok Shop <cipher>"; produk/pesanan tetap
+    ter-sync; tidak ada kebocoran token/secret/sign ke log/respons.
+    """
+    client, factory = sync_client
+    store_id, _ws = _make_store(factory, platform="tiktok", store_name="TikTok Shop")
+    get_calls = []
+    post_calls = []
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params, headers):
+            get_calls.append((url, dict(params), dict(headers)))
+            if "/authorization/202309/shops" in url:
+                return _FakeResp({"code": 0, "message": "ok", "data": {"shops": [
+                    {"cipher": "cipher-auto-9", "name": "Toko Auto"}]}})
+            raise AssertionError(url)
+
+        def post(self, url, *, params, headers, content):
+            post_calls.append((url, dict(params), dict(headers), bytes(content)))
+            if "products/search" in url:
+                return _FakeResp({"code": 0, "message": "ok", "data": {"products": [{
+                    "id": "p1", "title": "Sepatu Lari", "price": {"sale_price": "250000"},
+                    "skus": [{"id": "s1", "seller_sku": "SKU-TT-1",
+                              "price": {"sale_price": "250000"},
+                              "stock_infos": [{"available_stock": 4}]}]}]}})
+            return _FakeResp({"code": 0, "message": "ok", "data": {"orders": [{
+                "id": "TT-ORDER-1", "status": "AWAITING_SHIPMENT", "create_time": 1767225600,
+                "payment": {"total_amount": {"value": "250000"},
+                            "shipping_fee_seller": {"value": "0"}},
+                "line_items": [{"seller_sku": "SKU-TT-1", "quantity": 1,
+                                "sale_price": "250000"}]}]}})
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["skipped"] is False, body
+    assert body["products_synced"] == 1 and body["orders_synced"] == 1, body
+
+    # --- Panggilan GET shops: URL, header, query, dan sign v202309+ ----------
+    assert len(get_calls) == 1, get_calls
+    url, params, headers = get_calls[0]
+    assert url == "https://open-api.tiktokglobalshop.com/authorization/202309/shops", url
+    assert headers.get("x-tts-access-token") == "MUST_NOT_APPEAR_ACCESS", headers
+    assert headers.get("Content-Type") == "application/json", headers
+    assert set(params) == {"app_key", "timestamp", "sign"}, params
+    assert "shop_cipher" not in params and "access_token" not in params, params
+    assert params.get("app_key") == "tt-key-qa", params
+    expected_sign = _expected_tiktok_sign(
+        "MUST_NOT_APPEAR_SECRET", "/authorization/202309/shops", params)
+    assert params.get("sign") == expected_sign, params
+
+    # --- Produk/pesanan tetap ditarik memakai cipher hasil resolve ----------
+    assert post_calls and all(
+        h.get("x-tts-shop-cipher") == "cipher-auto-9" for _, _, h, _ in post_calls
+    ), post_calls
+    for url_p, params_p, _headers_p, content_p in post_calls:
+        path_p = url_p.replace("https://open-api.tiktokglobalshop.com", "")
+        signer_params = dict(params_p)
+        signer_params["shop_cipher"] = "cipher-auto-9"  # ikut ter-sign, tak terkirim sebagai query
+        expected_p = _expected_tiktok_sign(
+            "MUST_NOT_APPEAR_SECRET", path_p, signer_params, bytes(content_p))
+        assert params_p.get("sign") == expected_p, (url_p, params_p)
+
+    # --- Cipher tersimpan ke store_name format aman ---
+    from app.models import MarketplaceStore, Order, ProductSKU
+
+    db = factory()
+    store = db.query(MarketplaceStore).filter_by(id=store_id).first()
+    assert store.store_name == "TikTok Shop cipher-auto-9", store.store_name
+    assert store.last_sync_at is not None
+    assert db.query(ProductSKU).filter_by(store_id=store_id).count() == 1
+    assert db.query(Order).filter_by(store_id=store_id, order_sn="TT-ORDER-1").count() == 1
+    db.close()
+
+    for secret in SENSITIVE + (expected_sign,):
+        assert secret not in r.text
+        assert secret not in caplog.text
+
+
 def test_sync_unknown_store_404_and_tiktok_without_cipher_skips(sync_client, monkeypatch):
     client, factory = sync_client
     r = client.post("/api/v1/stores/does-not-exist/sync")
     assert r.status_code == 404
 
+    # Tanpa cipher: auto-resolve dicoba, shops kosong -> tetap skipped jujur
+    # tanpa panggilan produk/pesanan (tanpa mengarang data).
     store_id, _ws = _make_store(factory, platform="tiktok", store_name="TikTok Shop")
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params, headers):
+            if "/authorization/202309/shops" in url:
+                return _FakeResp({"code": 0, "message": "ok", "data": {"shops": []}})
+            raise AssertionError(url)
+
+        def post(self, url, *, params, headers, content):
+            raise AssertionError("no product/order call without a resolved cipher")
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
     monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-qa")
     monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
     r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
     assert r.status_code == 200, r.text
     assert r.json()["skipped"] is True

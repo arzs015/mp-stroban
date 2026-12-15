@@ -303,11 +303,40 @@ def _fetch_shopee(store, access_token):
     return {"products": products, "orders": orders}
 
 # --- TikTok Shop (Partner API v2, read-only) ----------------------------------
-def _tiktok_sign(cfg, path, query_params, body_bytes):
-    """Sign TikTok v2: HMAC_SHA256(app_secret, path+sorted_query+body)."""
-    query = "".join(f"{k}{query_params[k]}" for k in sorted(query_params) if k != "sign")
-    base = f"{path}{query}{body_bytes.decode('utf-8', 'replace')}"
-    return hmac.new(cfg["app_secret"].encode(), base.encode(), hashlib.sha256).hexdigest()
+_TIKTOK_OPENAPI_BASE_URL = "https://open-api.tiktokglobalshop.com"
+
+
+def _tiktok_sign(cfg, path, query_params, body_bytes=None):
+    """Sign TikTok v202309+: HMAC-SHA256(app_secret, secret+base+secret).
+
+    Query parameter diurutkan alfabet (selain ``sign`` dan
+    ``access_token``); base = path + "".join(f"{k}{v}" for sorted) +
+    exact body bytes (bila ada). Kunci HMAC dan pembungkus teks sama-sama
+    app_secret: ``hmac_sha256(app_secret, f"{app_secret}{base}{app_secret}")``.
+    """
+    secret = str(cfg.get("app_secret") or "")
+    signed_params = {k: v for k, v in (query_params or {}).items()
+                     if k not in ("sign", "access_token")}
+    query = "".join(f"{k}{signed_params[k]}" for k in sorted(signed_params))
+    body_text = body_bytes.decode("utf-8", "replace") if body_bytes else ""
+    base = f"{path}{query}{body_text}"
+    return hmac.new(secret.encode(), f"{secret}{base}{secret}".encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def _tiktok_api_base_url(cfg):
+    """Base URL API TikTok Shop (bukan host auth).
+
+    Endpoint bisnis/otorisasi v202309 ada di
+    ``https://open-api.tiktokglobalshop.com``. ``TIKTOK_API_BASE_URL``
+    tetap dapat meng-override untuk pengujian lokal, tetapi default
+    ``_tiktok_cfg()`` (host otorisasi ``auth.tiktok-shops.com`` khusus
+    token get/refresh) tidak pernah dipakai untuk panggilan API ini.
+    """
+    configured = (cfg.get("base_url") or "").rstrip("/")
+    if configured and "auth.tiktok-shops.com" not in configured:
+        return configured
+    return _TIKTOK_OPENAPI_BASE_URL
 
 
 def _tiktok_post(cfg, path, access_token, shop_cipher, body):
@@ -326,8 +355,8 @@ def _tiktok_post(cfg, path, access_token, shop_cipher, body):
                "x-tts-shop-cipher": shop_cipher}
     try:
         with httpx.Client(timeout=20.0) as client:
-            resp = client.post(f"{cfg['base_url']}{path}", params=params, headers=headers,
-                               content=body_bytes)
+            resp = client.post(f"{_tiktok_api_base_url(cfg)}{path}", params=params,
+                               headers=headers, content=body_bytes)
     except httpx.HTTPError:
         raise _sync_failed("TikTok") from None
     if getattr(resp, "is_error", False):
@@ -343,16 +372,83 @@ def _tiktok_post(cfg, path, access_token, shop_cipher, body):
     return data.get("data") or {}
 
 
+_TIKTOK_SHOPS_PATH = "/authorization/202309/shops"
+
+
+def _get_tiktok_shops(cfg, access_token):
+    """GET daftar toko ter-otorisasi TikTok: ``GET /authorization/202309/shops``.
+
+    Header ``x-tts-access-token`` + ``Content-Type: application/json``;
+    query ``app_key``, ``timestamp``, ``sign`` (tanpa body, tanpa
+    shop_cipher). Mengembalikan ``data`` (berisi ``shops``) bila
+    ``code == 0``; kegagalan lain -> 502 bersih. Access token, app_secret,
+    dan sign tidak pernah masuk log/respons.
+    """
+    stamp = str(int(time.time()))
+    query = {"app_key": cfg["app_key"], "timestamp": stamp}
+    sign = _tiktok_sign(cfg, _TIKTOK_SHOPS_PATH, query)
+    params = dict(query)
+    params["sign"] = sign
+    headers = {"x-tts-access-token": access_token,
+               "Content-Type": "application/json"}
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(f"{_tiktok_api_base_url(cfg)}{_TIKTOK_SHOPS_PATH}",
+                              params=params, headers=headers)
+    except httpx.HTTPError:
+        raise _sync_failed("TikTok") from None
+    if getattr(resp, "is_error", False):
+        raise _sync_failed("TikTok")
+    data = _resp_json(resp)
+    try:
+        code_value = int(data.get("code", 0))
+    except (TypeError, ValueError):
+        code_value = -1
+    if code_value != 0:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="TikTok sync request rejected by marketplace")
+    return data.get("data") or {}
+
+
+def _first_tiktok_shop(shops_data):
+    """Ambil (cipher, shop_name) toko pertama dari respons shops, atau ("", "")."""
+    for shop in (shops_data or {}).get("shops") or []:
+        if not isinstance(shop, dict):
+            continue
+        cipher = _str(shop.get("cipher") or shop.get("shop_cipher"))
+        if cipher:
+            shop_name = _str(shop.get("name") or shop.get("shop_name")
+                             or shop.get("seller_name"))
+            return cipher, shop_name
+    return "", ""
+
+
 def _fetch_tiktok(store, access_token):
-    """Tarik produk/SKU + pesanan terbaru TikTok (read-only)."""
+    """Tarik produk/SKU + pesanan terbaru TikTok (read-only).
+
+    Bila toko belum memiliki shop_cipher (store_name masih polos
+    "TikTok Shop" dari callback OAuth), cipher diambil otomatis dari
+    GET /authorization/202309/shops (toko pertama), disimpan ke
+    store_name dalam format "TikTok Shop <cipher>" yang dibaca
+    _extract_shop_cipher, lalu penarikan produk/pesanan dilanjutkan.
+    Bila endpoint shops tidak menghasilkan cipher yang dapat dipakai,
+    sync tetap jujur skipped=True tanpa mengarang data.
+    """
     cfg = _tiktok_cfg()
     if not cfg["app_key"] or not cfg["app_secret"]:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_APP_SECRET)")
     cipher = _extract_shop_cipher(store)
     if not cipher:
-        # Jujur: tanpa shop_cipher hasil OAuth, tidak ada toko yang bisa dituju.
-        return {"products": [], "orders": [], "skipped": True}
+        # Auto-resolve: ambil cipher + nama toko pertama yang ter-otorisasi.
+        # Nama toko TIDAK di-log (boleh memuat data toko); hanya cipher
+        # yang disimpan ke store_name agar sync berikutnya langsung punya.
+        cipher, _shop_name = _first_tiktok_shop(_get_tiktok_shops(cfg, access_token))
+        if not cipher:
+            return {"products": [], "orders": [], "skipped": True}
+        store.store_name = f"TikTok Shop {cipher}"[:255]
+        logger.info("TikTok shop_cipher resolved via /authorization/202309/shops store_id=%s",
+                    store.id)
 
     pdata = _tiktok_post(cfg, "/product/202309/products/search", access_token, cipher,
                          {"page_size": _MAX_ITEMS})
