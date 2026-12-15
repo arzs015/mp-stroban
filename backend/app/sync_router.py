@@ -196,29 +196,55 @@ def _fetch_shopee(store, access_token):
             raise
         _warn_sandbox_product_error_unknown(item_list_path)
         listing = {}
+    listed_items = [item for item in (listing.get("item") or [])
+                    if item.get("item_id") is not None]
+    item_ids = [item.get("item_id") for item in listed_items]
     products = []
-    for item in listing.get("item") or []:
-        item_id = item.get("item_id")
-        if item_id is None:
-            continue
-        detail = _shopee_get(cfg, "/api/v2/product/get_item_base_info", access_token,
-                             shop_id, {"item_id": item_id})
-        info = (detail.get("item_info") or [{}])[0] if detail else {}
-        base_name = _str(info.get("item_name") or item.get("item_name") or "Shopee item")
-        base_price = _decimal(info.get("original_price"))
-        models = (detail.get("item_model") or []) if detail else []
-        if models:
-            for model in models:
-                stock = sum(_int(e.get("current_stock")) for e in (model.get("stock_info") or []))
-                products.append({
-                    "sku_code": _str(model.get("model_sku") or f"{item_id}-{model.get('model_id')}"),
-                    "product_name": _str(f"{base_name} ({model.get('model_name', '')})") or base_name,
-                    "price": _decimal(model.get("original_price") or base_price),
-                    "stock": stock})
-        else:
-            stock = sum(_int(e.get("current_stock")) for e in (info.get("stock_info") or []))
-            products.append({"sku_code": _str(info.get("item_sku") or str(item_id)),
-                             "product_name": base_name, "price": base_price, "stock": stock})
+    if item_ids:
+        # Satu panggilan batch: parameter item_id_list berupa string koma —
+        # ",".join(str(i) for i in item_ids[:50]) — bukan list Python dan
+        # bukan nama parameter lain (mis. item_id tunggal per request).
+        base_detail = _shopee_get(cfg, "/api/v2/product/get_item_base_info", access_token,
+                                  shop_id,
+                                  {"item_id_list": ",".join(str(i) for i in item_ids[:50])})
+        infos_by_id = {info.get("item_id"): info
+                       for info in (base_detail.get("item_info") or [])
+                       if isinstance(info, dict) and info.get("item_id") is not None}
+        models_by_item = {}
+        for model in base_detail.get("item_model") or []:
+            if isinstance(model, dict) and model.get("item_id") is not None:
+                models_by_item.setdefault(model.get("item_id"), []).append(model)
+        for item in listed_items:
+            item_id = item.get("item_id")
+            # Respons batch membawa item_id per entri. Bentuk lama
+            # (satu item tanpa pembeda) dipakai sebagai fallback bila
+            # dictionary per-id kosong.
+            info = infos_by_id.get(item_id)
+            models = models_by_item.get(item_id) or []
+            if info is None:
+                if not infos_by_id and len(listed_items) == 1:
+                    all_info = base_detail.get("item_info") or []
+                    info = all_info[0] if all_info else {}
+                    models = base_detail.get("item_model") or []
+                else:
+                    info = {}
+            base_name = _str(info.get("item_name") or item.get("item_name") or "Shopee item")
+            base_price = _decimal(info.get("original_price"))
+            if models:
+                for model in models:
+                    stock = sum(_int(e.get("current_stock")) for e in (model.get("stock_info") or []))
+                    products.append({
+                        "sku_code": _str(model.get("model_sku") or f"{item_id}-{model.get('model_id')}"),
+                        "product_name": _str(f"{base_name} ({model.get('model_name', '')})") or base_name,
+                        "price": _decimal(model.get("original_price") or base_price),
+                        "stock": stock})
+            else:
+                stock = sum(_int(e.get("current_stock")) for e in (info.get("stock_info") or []))
+                products.append({"sku_code": _str(info.get("item_sku") or str(item_id)),
+                                 "product_name": base_name, "price": base_price, "stock": stock})
+    # item_ids kosong (termasuk degradasi sandbox product.error_unknown):
+    # panggilan get_item_base_info dilewati sepenuhnya, products tetap []
+    # dan alur langsung lanjut ke penarikan pesanan di bawah.
 
     now_ts = int(time.time())
     # Shopee v2 membatasi time_to - time_from <= 15 hari per request, jadi

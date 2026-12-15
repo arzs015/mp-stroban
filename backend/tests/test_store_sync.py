@@ -219,6 +219,16 @@ def test_shopee_sync_sandbox_idempotent_and_secret_safe(sync_client, monkeypatch
         and isinstance(p.get("item_status"), str)
         for p in item_list_params
     ), item_list_params
+    # get_item_base_info: satu panggilan batch per sync (test memanggil sync 2x)
+    # dengan item_id_list string koma.
+    base_info_calls = [p for u, p in calls if "get_item_base_info" in u]
+    assert len(base_info_calls) == 2, base_info_calls
+    assert all(
+        p.get("item_id_list") == "555"
+        and isinstance(p.get("item_id_list"), str)
+        and "item_id" not in p
+        for p in base_info_calls
+    ), base_info_calls
     for secret in SENSITIVE:
         assert secret not in r1.text and secret not in r2.text
         assert secret not in caplog.text
@@ -552,6 +562,9 @@ def test_shopee_sandbox_product_error_unknown_continues_to_orders(
     # Penarikan pesanan tetap terjadi setelah kegagalan daftar produk.
     assert any("get_order_list" in u for u, _ in calls), calls
     assert any("get_order_detail" in u for u, _ in calls), calls
+
+    # Daftar item kosong -> get_item_base_info tidak pernah dipanggil.
+    assert not any("get_item_base_info" in u for u, _ in calls), calls
 
     # Warning ringkas tercatat, tanpa kebocoran rahasia ke log/respons.
     assert "product.error_unknown" in caplog.text
