@@ -48,6 +48,22 @@ def _decimal(value: Any) -> Decimal:
         return Decimal("0.00")
 
 
+def _tiktok_money(value: Any) -> Any:
+    """Unwrap nominal uang TikTok sebelum ``_decimal``.
+
+    TikTok mengembalikan field harga dalam beberapa bentuk: string/angka
+    langsung (mis. ``"150000"``), dict ``{"value": "150000"}``, atau dict
+    ``{"amount": "150000"}``. Dict dengan kedua kunci memakai ``value``
+    lebih dulu; bentuk lain/None diteruskan apa adanya agar ``_decimal``
+    tetap menghasilkan ``0.00`` yang aman.
+    """
+    if isinstance(value, dict):
+        if value.get("value") is not None:
+            return value.get("value")
+        return value.get("amount")
+    return value
+
+
 def _int(value: Any) -> int:
     try:
         return int(value)
@@ -513,11 +529,12 @@ def _fetch_tiktok(store, access_token):
     products = []
     for prod in pdata.get("products") or []:
         base_name = _str(prod.get("title") or "TikTok product")
-        base_price = _decimal(((prod.get("price") or {}).get("sale_price")))
+        base_price = _decimal(_tiktok_money((prod.get("price") or {}).get("sale_price")))
         skus = prod.get("skus") or []
         if skus:
             for sku in skus:
-                price = _decimal(((sku.get("price") or {}).get("sale_price")) or base_price)
+                sku_price = _decimal(_tiktok_money((sku.get("price") or {}).get("sale_price")))
+                price = sku_price if sku_price != 0 else base_price
                 stock = sum(_int(e.get("available_stock")) for e in (sku.get("stock_infos") or []))
                 products.append({"sku_code": _str(sku.get("seller_sku") or sku.get("id") or ""),
                                  "product_name": _str(f"{base_name} ({sku.get('seller_sku', '')})") or base_name,
@@ -535,13 +552,13 @@ def _fetch_tiktok(store, access_token):
     for order in odata.get("orders") or []:
         items = []
         for it in order.get("line_items") or []:
-            sale_price = it.get("sale_price")
-            unit_price = sale_price.get("value") if isinstance(sale_price, dict) else sale_price
+            unit_price = _tiktok_money(it.get("sale_price"))
             items.append({"sku_code": _str(it.get("seller_sku") or it.get("sku_id") or ""),
                           "quantity": _int(it.get("quantity") or 1),
                           "unit_price": _decimal(unit_price)})
-        total = _decimal(((order.get("payment") or {}).get("total_amount") or {}).get("value"))
-        shipping = _decimal(((order.get("payment") or {}).get("shipping_fee_seller") or {}).get("value"))
+        payment = order.get("payment") or {}
+        total = _decimal(_tiktok_money(payment.get("total_amount")))
+        shipping = _decimal(_tiktok_money(payment.get("shipping_fee_seller")))
         ts = _int(order.get("create_time"))
         orders.append({"order_sn": _str(order.get("id") or "", 100),
             "buyer_username": None,

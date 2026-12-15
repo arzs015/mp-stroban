@@ -101,6 +101,21 @@ def test_tiktok_expires_at_absolute_timestamp():
     assert _tiktok_expires_at({"access_token_expire_in": str(ts)}) == result
 
 
+def test_tiktok_money_unwraps_string_number_and_dict_forms():
+    """_tiktok_money: string/angka langsung, dict value, dan dict amount."""
+    from app.sync_router import _decimal, _tiktok_money
+
+    assert _decimal(_tiktok_money("150000")) == Decimal("150000")
+    assert _decimal(_tiktok_money(150000)) == Decimal("150000")
+    assert _decimal(_tiktok_money({"value": "150000"})) == Decimal("150000")
+    assert _decimal(_tiktok_money({"amount": "150000"})) == Decimal("150000")
+    # value didahulukan bila kedua kunci ada; bentuk kosong/invalid -> 0.00.
+    assert _decimal(_tiktok_money({"value": "1", "amount": "2"})) == Decimal("1")
+    assert _decimal(_tiktok_money(None)) == Decimal("0.00")
+    assert _decimal(_tiktok_money({})) == Decimal("0.00")
+    assert _decimal(_tiktok_money("bukan-angka")) == Decimal("0.00")
+
+
 def test_tiktok_expires_at_relative_duration():
     from app.oauth_router import _tiktok_expires_at
 
@@ -671,6 +686,76 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
     db.close()
 
     for secret in SENSITIVE + (expected_sign,):
+        assert secret not in r.text
+        assert secret not in caplog.text
+
+
+def test_tiktok_sync_money_string_and_amount_forms(sync_client, monkeypatch, caplog):
+    """Payload TikTok asli: uang berupa string langsung + dict amount/value.
+
+    payment.total_amount string "150000" (bukan dict) harus tersimpan
+    Decimal("150000") — bukan 0.00 — bersama shipping_fee_seller dict
+    amount, sale_price produk/SKU dict amount, dan line item dict value.
+    """
+    client, factory = sync_client
+    store_id, _ws = _make_store(factory, platform="tiktok", store_name="TikTok Shop cipher-tt-money")
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, *, params, headers, content):
+            if "products/search" in url:
+                return _FakeResp({"code": 0, "message": "ok", "data": {"products": [{
+                    "id": "p-money", "title": "Sepatu Uang", 
+                    "price": {"sale_price": {"amount": "175000"}},
+                    "skus": [{"id": "s-money", "seller_sku": "SKU-TT-MONEY",
+                              "price": {"sale_price": {"amount": "175000"}},
+                              "stock_infos": [{"available_stock": 3}]}]}]}})
+            return _FakeResp({"code": 0, "message": "ok", "data": {"orders": [{
+                "id": "TT-ORDER-MONEY", "status": "AWAITING_SHIPMENT", "create_time": 1767225600,
+                "payment": {"total_amount": "150000",
+                            "shipping_fee_seller": {"amount": "10000"}},
+                "line_items": [{"seller_sku": "SKU-TT-MONEY", "quantity": 2,
+                                "sale_price": {"value": "75000"}}]}]}})
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
+
+    assert r.status_code == 200, r.text
+    assert r.json()["products_synced"] == 1 and r.json()["orders_synced"] == 1
+
+    from app.models import Order, OrderItem, ProductSKU
+
+    db = factory()
+    sku = db.query(ProductSKU).filter_by(store_id=store_id, sku_code="SKU-TT-MONEY").first()
+    assert sku is not None
+    assert isinstance(sku.current_price, Decimal)
+    assert Decimal(str(sku.current_price)) == Decimal("175000")
+
+    order = db.query(Order).filter_by(store_id=store_id, order_sn="TT-ORDER-MONEY").first()
+    assert order is not None
+    assert Decimal(str(order.total_amount)) == Decimal("150000"), order.total_amount
+    assert Decimal(str(order.shipping_fee)) == Decimal("10000"), order.shipping_fee
+    item = db.query(OrderItem).filter_by(order_id=order.id).first()
+    assert item is not None
+    assert Decimal(str(item.unit_price)) == Decimal("75000"), item.unit_price
+    db.close()
+
+    for secret in SENSITIVE:
         assert secret not in r.text
         assert secret not in caplog.text
 
