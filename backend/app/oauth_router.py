@@ -146,11 +146,33 @@ def _exchange_shopee_token(code: str, shop_id: int) -> Dict[str, Any]:
         resp = client.post(url, params=params, json=body)
         resp.raise_for_status()
         data = resp.json()
-    if int(data.get("error", 0)) != 0:
-        # Pesan upstream mentah tidak diteruskan (mungkin memuat data sensitif).
+    err = data.get("error")
+    if err not in (None, "", 0, "0"):
+        # Jangan pernah meneruskan kredensial/token ke log atau respons JSON.
+        # Redaksi nilai sensitif yang mungkin ikut terbawa upstream, lalu
+        # batasi panjang detail error agar tidak membocorkan payload mentah.
+        sensitive_values = [
+            str(value)
+            for value in (
+                cfg.get("partner_key"),
+                code,
+                data.get("access_token"),
+                data.get("refresh_token"),
+            )
+            if value
+        ]
+
+        def _safe_detail_part(value: Any) -> str:
+            text = "" if value is None else str(value)
+            for sensitive in sensitive_values:
+                text = text.replace(sensitive, "[REDACTED]")
+            return text[:200]
+
+        err_text = _safe_detail_part(err)
+        message_text = _safe_detail_part(data.get("message", ""))
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Shopee token exchange failed",
+            status_code=400,
+            detail=f"Shopee OAuth error: {err_text} ({message_text})",
         )
     return data
 

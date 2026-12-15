@@ -124,6 +124,13 @@ def test_shopee_oauth_callback_encrypts_tokens(monkeypatch):
     assert res.status_code == 200
     body = res.json()
     assert body["success"] is True and body["platform"] == "shopee"
+    response_text = res.text
+    for secret in (
+        "sandbox-code-123",
+        "sandbox_access_token_xyz",
+        "sandbox_refresh_token_xyz",
+    ):
+        assert secret not in response_text
 
     db = TestingSessionLocal()
     store = db.query(MarketplaceStore).filter(MarketplaceStore.id == body["store_id"]).first()
@@ -166,17 +173,113 @@ def test_oauth_without_credentials_returns_503_honestly(monkeypatch):
     assert res.status_code == 503
 
 
-class _FakeShopeeResponse:
-    def raise_for_status(self):
-        return None
+def test_shopee_token_exchange_empty_string_error_is_success(monkeypatch, caplog):
+    """Shopee API v2 sukses memakai ``"error": ""``; jangan memicu ValueError."""
+    import logging
 
-    def json(self):
-        return {
+    import app.oauth_router as oauth
+    from fastapi import HTTPException
+
+    payloads = []
+    for error_value in ("", None, 0, "0"):
+        payloads.append(
+            {
+                "error": error_value,
+                "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+                "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+                "expire_in": 14400,
+            }
+        )
+    # Payload tanpa field error sama sekali juga harus sukses.
+    payloads.append(
+        {
+            "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+            "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+            "expire_in": 14400,
+        }
+    )
+
+    current_payload = {}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, params, json):
+            return _FakeShopeeResponse(current_payload["payload"])
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_IN_LOGS_KEY")
+    monkeypatch.setenv("SHOPEE_ENV", "sandbox")
+
+    with caplog.at_level(logging.INFO):
+        for payload in payloads:
+            current_payload["payload"] = payload
+            result = oauth._exchange_shopee_token(
+                "MUST_NOT_APPEAR_IN_LOGS_CODE", 123456
+            )
+            assert result["access_token"] == "MUST_NOT_APPEAR_IN_LOGS_ACCESS"
+            assert result["refresh_token"] == "MUST_NOT_APPEAR_IN_LOGS_REFRESH"
+
+    # Error nyata tetap menjadi HTTPException 400, tetapi detail tidak boleh
+    # membocorkan partner_key/code/token walau upstream mengembalikannya.
+    current_payload["payload"] = {
+        "error": "invalid_code",
+        "message": (
+            "upstream echoed MUST_NOT_APPEAR_IN_LOGS_KEY "
+            "MUST_NOT_APPEAR_IN_LOGS_CODE "
+            "MUST_NOT_APPEAR_IN_LOGS_ACCESS "
+            "MUST_NOT_APPEAR_IN_LOGS_REFRESH"
+        ),
+        "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+        "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+    }
+    with caplog.at_level(logging.INFO):
+        try:
+            oauth._exchange_shopee_token("MUST_NOT_APPEAR_IN_LOGS_CODE", 123456)
+            pytest.fail("error Shopee nyata harus menjadi HTTPException")
+        except HTTPException as exc:
+            assert exc.status_code == 400
+            detail = str(exc.detail)
+            assert "invalid_code" in detail
+            for secret in (
+                "MUST_NOT_APPEAR_IN_LOGS_KEY",
+                "MUST_NOT_APPEAR_IN_LOGS_CODE",
+                "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+                "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+            ):
+                assert secret not in detail
+
+    for secret in (
+        "MUST_NOT_APPEAR_IN_LOGS_KEY",
+        "MUST_NOT_APPEAR_IN_LOGS_CODE",
+        "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+        "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+    ):
+        assert secret not in caplog.text
+
+
+class _FakeShopeeResponse:
+    def __init__(self, payload=None):
+        self._payload = payload or {
             "error": 0,
             "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
             "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
             "expire_in": 14400,
         }
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self._payload
 
 
 def test_shopee_token_exchange_selects_base_url_from_env(monkeypatch, caplog):
@@ -246,13 +349,19 @@ def test_shopee_token_exchange_failure_does_not_log_secrets(monkeypatch, caplog)
     import logging
 
     import app.oauth_router as oauth
+    from fastapi import HTTPException
 
     class FailingResponse:
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {"error": 1, "error_msg": "MUST_NOT_APPEAR_IN_LOGS_UPSTREAM"}
+            return {
+                "error": 1,
+                "message": "MUST_NOT_APPEAR_IN_LOGS_UPSTREAM",
+                "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+                "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+            }
 
     class FakeClient:
         def __init__(self, *, timeout):
@@ -273,15 +382,21 @@ def test_shopee_token_exchange_failure_does_not_log_secrets(monkeypatch, caplog)
     monkeypatch.setenv("SHOPEE_ENV", "sandbox")
 
     with caplog.at_level(logging.INFO):
-        with pytest.raises(Exception):
+        with pytest.raises(HTTPException) as exc_info:
             oauth._exchange_shopee_token("MUST_NOT_APPEAR_IN_LOGS_CODE", 123456)
 
+    assert exc_info.value.status_code == 400
+    detail = str(exc_info.value.detail)
     for secret in (
         "MUST_NOT_APPEAR_IN_LOGS_KEY",
         "MUST_NOT_APPEAR_IN_LOGS_CODE",
-        "MUST_NOT_APPEAR_IN_LOGS_UPSTREAM",
+        "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+        "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
     ):
+        assert secret not in detail
         assert secret not in caplog.text
+    # Pesan upstream yang tidak memuat kredensial tetap diteruskan terbatas.
+    assert "MUST_NOT_APPEAR_IN_LOGS_UPSTREAM" in detail
 
 
 def test_tiktok_webhook_signature_and_idempotency(monkeypatch):
