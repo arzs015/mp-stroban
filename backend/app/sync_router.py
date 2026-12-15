@@ -310,10 +310,15 @@ _TIKTOK_OPENAPI_BASE_URL = "https://open-api.tiktokglobalshop.com"
 def _tiktok_sign(cfg, path, query_params, body_bytes=None):
     """Sign TikTok v202309+: HMAC-SHA256(app_secret, secret+base+secret).
 
-    Query parameter diurutkan alfabet (selain ``sign`` dan
+    ``path`` wajib path RELATIF (mis. ``/authorization/202309/shops``), bukan
+    URL penuh. Query parameter diurutkan alfabetis (selain ``sign`` dan
     ``access_token``); base = path + "".join(f"{k}{v}" for sorted) +
-    exact body bytes (bila ada). Kunci HMAC dan pembungkus teks sama-sama
-    app_secret: ``hmac_sha256(app_secret, f"{app_secret}{base}{app_secret}")``.
+    exact body bytes (hanya bila ada). Untuk GET tanpa body, body string
+    TIDAK ikut ditempel (tidak pernah "{}"/"None"). Kunci HMAC dan
+    pembungkus teks sama-sama app_secret:
+    ``hmac_sha256(app_secret, f"{app_secret}{base}{app_secret}")`` — hex
+    lowercase. Test vector resmi mengunci rumus ini di
+    test_tiktok_sign_official_vector.
     """
     secret = str(cfg.get("app_secret") or "")
     signed_params = {k: v for k, v in (query_params or {}).items()
@@ -321,8 +326,8 @@ def _tiktok_sign(cfg, path, query_params, body_bytes=None):
     query = "".join(f"{k}{signed_params[k]}" for k in sorted(signed_params))
     body_text = body_bytes.decode("utf-8") if body_bytes else ""
     base = f"{path}{query}{body_text}"
-    return hmac.new(secret.encode(), f"{secret}{base}{secret}".encode(),
-                    hashlib.sha256).hexdigest()
+    signature_text = f"{secret}{base}{secret}".encode()
+    return hmac.new(secret.encode(), signature_text, hashlib.sha256).hexdigest()
 
 
 def _tiktok_api_base_url(cfg):

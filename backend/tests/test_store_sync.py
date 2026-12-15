@@ -337,9 +337,37 @@ def _expected_tiktok_sign(secret, path, params, body_bytes=b""):
     """
     signed = {k: v for k, v in params.items() if k not in ("sign", "access_token")}
     query = "".join(f"{k}{signed[k]}" for k in sorted(signed))
-    base = f"{path}{query}{body_bytes.decode('utf-8', 'replace') if body_bytes else ''}"
+    base = f"{path}{query}{body_bytes.decode('utf-8') if body_bytes else ''}"
     return hmac.new(str(secret).encode(), f"{secret}{base}{secret}".encode(),
                     hashlib.sha256).hexdigest()
+
+
+def test_tiktok_sign_official_vector():
+    """Unit test vector resmi TikTok Shop untuk GET shops tanpa body.
+
+    Mengunci sekaligus: hanya path relatif "/authorization/202309/shops"
+    yang masuk base (bukan URL penuh); body string GET tidak ditempel
+    (tidak pernah "{}"/"None"); parameter terurut alfabetis tanpa "sign"/
+    "access_token"; dibungkus app_secret + base + app_secret; HMAC-SHA256
+    app_secret dengan hasil hex lowercase persis.
+    """
+    from app.sync_router import _tiktok_sign
+
+    cfg = {"app_key": "29a39d", "app_secret": "e59af819cc"}
+    params = {"app_key": "29a39d", "timestamp": "1623812664"}
+    expected = "b596b73e0cc6de07ac26f036364178ab16b0a907af13d43f0a0cd2345f582dc8"
+
+    # Tanpa body_bytes (default None), body kosong b"", dan params yang
+    # dicampur sign/access_token harus menghasilkan sign resmi yang sama.
+    assert _tiktok_sign(cfg, "/authorization/202309/shops", params) == expected
+    assert _tiktok_sign(cfg, "/authorization/202309/shops", params,
+                        body_bytes=b"") == expected
+    noisy_params = dict(params, sign="will-be-excluded",
+                        access_token="will-be-excluded")
+    assert _tiktok_sign(cfg, "/authorization/202309/shops", noisy_params) == expected
+    assert _expected_tiktok_sign("e59af819cc", "/authorization/202309/shops",
+                                 params) == expected
+    assert expected == expected.lower() and len(expected) == 64
 
 
 def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
