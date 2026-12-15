@@ -10,6 +10,7 @@ selalu Decimal; COGS SKU lama tidak ditimpa sync.
 """
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
@@ -318,7 +319,7 @@ def _tiktok_sign(cfg, path, query_params, body_bytes=None):
     signed_params = {k: v for k, v in (query_params or {}).items()
                      if k not in ("sign", "access_token")}
     query = "".join(f"{k}{signed_params[k]}" for k in sorted(signed_params))
-    body_text = body_bytes.decode("utf-8", "replace") if body_bytes else ""
+    body_text = body_bytes.decode("utf-8") if body_bytes else ""
     base = f"{path}{query}{body_text}"
     return hmac.new(secret.encode(), f"{secret}{base}{secret}".encode(),
                     hashlib.sha256).hexdigest()
@@ -339,11 +340,48 @@ def _tiktok_api_base_url(cfg):
     return _TIKTOK_OPENAPI_BASE_URL
 
 
-def _tiktok_post(cfg, path, access_token, shop_cipher, body):
-    """POST search TikTok ter-sign. Header/URL berisi token & sign: tak di-log."""
-    import json as _json
+def _raise_tiktok_failure(path, resp, data, sensitive_values):
+    """Log + detail 502 hanya berisi path/http/code/message TikTok.
 
-    body_bytes = _json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+    Format sama seperti error Shopee (``... sync failed (path=..., http=...,
+    ...)``). Code/message diredaksi dari access_token/sign/app_secret/app_key
+    (maks 200 char per bagian via _safe_shopee_text) — rahasia tidak pernah
+    masuk log maupun detail HTTPException.
+    """
+    http_status = getattr(resp, "status_code", None)
+    safe_code = _safe_shopee_text(data.get("code"), sensitive_values)
+    safe_message = _safe_shopee_text(data.get("message"), sensitive_values)
+    logger.warning("TikTok sync failed path=%s http_status=%s code=%r message=%r",
+                   path, http_status, safe_code, safe_message)
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=(f"TikTok sync failed (path={path}, http={http_status}, "
+                f"code={safe_code!r}, message={safe_message!r})"),
+    )
+
+
+def _tiktok_response_data(resp, path, sensitive_values):
+    """Return ``data`` TikTok bila sukses; HTTP error / code != 0 -> gagal aman."""
+    data = _resp_json(resp)
+    try:
+        code_value = int(data.get("code", 0))
+    except (TypeError, ValueError):
+        code_value = -1
+    if getattr(resp, "is_error", False) or code_value != 0:
+        _raise_tiktok_failure(path, resp, data, sensitive_values)
+    return data.get("data") or {}
+
+
+def _tiktok_post(cfg, path, access_token, shop_cipher, payload):
+    """POST search TikTok ter-sign. Header/URL berisi token & sign: tak di-log.
+
+    Payload diserialisasi SEKALI menjadi body_bytes; byte yang sama yang
+    masuk rumus sign (body_bytes.decode("utf-8") di _tiktok_sign) dikirim
+    apa adanya lewat content=body_bytes + header content-type
+    application/json, sehingga byte terkirim identik dengan yang
+    ditandatangani.
+    """
+    body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     stamp = str(int(time.time()))
     query = {"app_key": cfg["app_key"], "timestamp": stamp}
     signer_params = dict(query)
@@ -351,25 +389,18 @@ def _tiktok_post(cfg, path, access_token, shop_cipher, body):
     sign = _tiktok_sign(cfg, path, signer_params, body_bytes)
     params = dict(query)
     params["sign"] = sign
-    headers = {"Content-Type": "application/json", "x-tts-access-token": access_token,
+    headers = {"content-type": "application/json", "x-tts-access-token": access_token,
                "x-tts-shop-cipher": shop_cipher}
     try:
         with httpx.Client(timeout=20.0) as client:
             resp = client.post(f"{_tiktok_api_base_url(cfg)}{path}", params=params,
                                headers=headers, content=body_bytes)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        logger.warning("TikTok sync transport failed path=%s error_type=%s",
+                       path, type(exc).__name__)
         raise _sync_failed("TikTok") from None
-    if getattr(resp, "is_error", False):
-        raise _sync_failed("TikTok")
-    data = _resp_json(resp)
-    try:
-        code_value = int(data.get("code", 0))
-    except (TypeError, ValueError):
-        code_value = -1
-    if code_value != 0:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
-                            detail="TikTok sync request rejected by marketplace")
-    return data.get("data") or {}
+    return _tiktok_response_data(
+        resp, path, (access_token, sign, cfg.get("app_secret"), cfg.get("app_key")))
 
 
 _TIKTOK_SHOPS_PATH = "/authorization/202309/shops"
@@ -378,11 +409,12 @@ _TIKTOK_SHOPS_PATH = "/authorization/202309/shops"
 def _get_tiktok_shops(cfg, access_token):
     """GET daftar toko ter-otorisasi TikTok: ``GET /authorization/202309/shops``.
 
-    Header ``x-tts-access-token`` + ``Content-Type: application/json``;
+    Header ``x-tts-access-token`` + ``content-type: application/json``;
     query ``app_key``, ``timestamp``, ``sign`` (tanpa body, tanpa
     shop_cipher). Mengembalikan ``data`` (berisi ``shops``) bila
-    ``code == 0``; kegagalan lain -> 502 bersih. Access token, app_secret,
-    dan sign tidak pernah masuk log/respons.
+    ``code == 0``; HTTP error / ``code != 0`` -> 502 dengan detail hanya
+    path/http/code/message teredaksi. Access token, app_secret, dan sign
+    tidak pernah masuk log/respons.
     """
     stamp = str(int(time.time()))
     query = {"app_key": cfg["app_key"], "timestamp": stamp}
@@ -390,24 +422,18 @@ def _get_tiktok_shops(cfg, access_token):
     params = dict(query)
     params["sign"] = sign
     headers = {"x-tts-access-token": access_token,
-               "Content-Type": "application/json"}
+               "content-type": "application/json"}
     try:
         with httpx.Client(timeout=20.0) as client:
             resp = client.get(f"{_tiktok_api_base_url(cfg)}{_TIKTOK_SHOPS_PATH}",
                               params=params, headers=headers)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        logger.warning("TikTok sync transport failed path=%s error_type=%s",
+                       _TIKTOK_SHOPS_PATH, type(exc).__name__)
         raise _sync_failed("TikTok") from None
-    if getattr(resp, "is_error", False):
-        raise _sync_failed("TikTok")
-    data = _resp_json(resp)
-    try:
-        code_value = int(data.get("code", 0))
-    except (TypeError, ValueError):
-        code_value = -1
-    if code_value != 0:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
-                            detail="TikTok sync request rejected by marketplace")
-    return data.get("data") or {}
+    return _tiktok_response_data(
+        resp, _TIKTOK_SHOPS_PATH,
+        (access_token, sign, cfg.get("app_secret"), cfg.get("app_key")))
 
 
 def _first_tiktok_shop(shops_data):

@@ -14,6 +14,7 @@
 """
 import hashlib
 import hmac
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -409,7 +410,7 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
     url, params, headers = get_calls[0]
     assert url == "https://open-api.tiktokglobalshop.com/authorization/202309/shops", url
     assert headers.get("x-tts-access-token") == "MUST_NOT_APPEAR_ACCESS", headers
-    assert headers.get("Content-Type") == "application/json", headers
+    assert headers.get("content-type") == "application/json", headers
     assert set(params) == {"app_key", "timestamp", "sign"}, params
     assert "shop_cipher" not in params and "access_token" not in params, params
     assert params.get("app_key") == "tt-key-qa", params
@@ -421,8 +422,14 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
     assert post_calls and all(
         h.get("x-tts-shop-cipher") == "cipher-auto-9" for _, _, h, _ in post_calls
     ), post_calls
-    for url_p, params_p, _headers_p, content_p in post_calls:
+    for url_p, params_p, headers_p, content_p in post_calls:
         path_p = url_p.replace("https://open-api.tiktokglobalshop.com", "")
+        assert headers_p.get("content-type") == "application/json", headers_p
+        payload_p = json.loads(bytes(content_p).decode("utf-8"))
+        # Byte terkirim adalah serialisasi tunggal separators (",", ":") —
+        # byte yang sama inilah yang masuk rumus sign di bawah.
+        assert bytes(content_p) == json.dumps(
+            payload_p, separators=(",", ":")).encode("utf-8"), content_p
         signer_params = dict(params_p)
         signer_params["shop_cipher"] = "cipher-auto-9"  # ikut ter-sign, tak terkirim sebagai query
         expected_p = _expected_tiktok_sign(
@@ -482,6 +489,60 @@ def test_sync_unknown_store_404_and_tiktok_without_cipher_skips(sync_client, mon
     assert r.status_code == 200, r.text
     assert r.json()["skipped"] is True
     assert "MUST_NOT_APPEAR_SECRET" not in r.text and "MUST_NOT_APPEAR_ACCESS" not in r.text
+
+
+@pytest.mark.parametrize("http_error", [False, True])
+def test_tiktok_error_logged_safely(sync_client, monkeypatch, caplog, http_error):
+    """Error TikTok: log+detail hanya path/http/code/message; rahasia tak bocor."""
+    client, factory = sync_client
+    store_id, _ws = _make_store(factory, platform="tiktok", store_name="TikTok Shop cipher-tt-1")
+    sign_seen = {}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, *, params, headers, content):
+            sign_seen["sign"] = params.get("sign")
+            resp = _FakeResp({
+                "code": 36004001,
+                "message": (
+                    "invalid sign MUST_NOT_APPEAR_SIGN MUST_NOT_APPEAR_ACCESS "
+                    "MUST_NOT_APPEAR_SECRET " + str(params.get("sign"))
+                ),
+            })
+            resp.is_error = http_error
+            resp.status_code = 401 if http_error else 200
+            return resp
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
+
+    assert r.status_code == 502, r.text
+    detail = r.json()["detail"]
+    assert "/product/202309/products/search" in detail, detail
+    assert f"http={401 if http_error else 200}" in detail, detail
+    assert "36004001" in detail, detail
+    assert "invalid sign" in detail, detail
+    for secret in SENSITIVE + ("tt-key-qa", str(sign_seen.get("sign"))):
+        assert secret not in detail
+        assert secret not in r.text
+        assert secret not in caplog.text
+    assert "36004001" in caplog.text
+    assert "/product/202309/products/search" in caplog.text
 
 
 def test_tiktok_refresh_expiry_absolute_timestamp(monkeypatch, caplog):
