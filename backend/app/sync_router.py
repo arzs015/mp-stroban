@@ -305,6 +305,7 @@ def _fetch_shopee(store, access_token):
 
 # --- TikTok Shop (Partner API v2, read-only) ----------------------------------
 _TIKTOK_OPENAPI_BASE_URL = "https://open-api.tiktokglobalshop.com"
+_TIKTOK_PAGE_SIZE = "20"  # query param ter-sign POST search TikTok (bukan field body)
 
 
 def _tiktok_sign(cfg, path, query_params, body_bytes=None):
@@ -383,7 +384,8 @@ def _tiktok_post(cfg, path, access_token, shop_cipher, payload):
     Kontrak anti-106001 (sama seperti GET shops): payload diserialisasi
     SEKALI menjadi ``body_str``/``body_bytes``; ``signed_params`` berisi
     SELURUH query parameter aktual yang dikirim (``app_key``,
-    ``timestamp``, ``shop_cipher``) dan ditandatangani dengan
+    ``page_size`` = ``"20"``, ``timestamp``, ``shop_cipher``) — dimasukkan
+    SEBELUM ``_tiktok_sign`` dipanggil — dan ditandatangani dengan
     ``_tiktok_sign`` yang sama — ``body_str`` ditempel tepat di akhir base
     string setelah query params terurut, sebelum dibungkus ``app_secret``.
     Objek ``signed_params`` yang sama persis lalu ditambah ``sign`` dan
@@ -393,8 +395,8 @@ def _tiktok_post(cfg, path, access_token, shop_cipher, payload):
     """
     body_str = json.dumps(payload, separators=(",", ":"))
     body_bytes = body_str.encode("utf-8")
-    signed_params = {"app_key": cfg["app_key"], "timestamp": str(int(time.time())),
-                     "shop_cipher": shop_cipher}
+    signed_params = {"app_key": cfg["app_key"], "page_size": _TIKTOK_PAGE_SIZE,
+                     "shop_cipher": shop_cipher, "timestamp": str(int(time.time()))}
     signed_params["sign"] = _tiktok_sign(cfg, path, signed_params, body_bytes)
     headers = {"x-tts-access-token": access_token, "content-type": "application/json",
                "x-tts-shop-cipher": shop_cipher}
@@ -507,7 +509,7 @@ def _fetch_tiktok(store, access_token):
                     store.id)
 
     pdata = _tiktok_post(cfg, "/product/202309/products/search", access_token, cipher,
-                         {"page_size": _MAX_ITEMS})
+                         {})  # page_size="20" ada di query ter-sign (_tiktok_post)
     products = []
     for prod in pdata.get("products") or []:
         base_name = _str(prod.get("title") or "TikTok product")
@@ -527,9 +529,8 @@ def _fetch_tiktok(store, access_token):
 
     now_ts = int(time.time())
     odata = _tiktok_post(cfg, "/order/202309/orders/search", access_token, cipher,
-                         {"page_size": _MAX_ORDERS,
-                          "create_time_ge": now_ts - _ORDER_LOOKBACK_DAYS * 86400,
-                          "create_time_lt": now_ts})
+                         {"create_time_ge": now_ts - _ORDER_LOOKBACK_DAYS * 86400,
+                          "create_time_lt": now_ts})  # page_size="20" di query ter-sign
     orders = []
     for order in odata.get("orders") or []:
         items = []

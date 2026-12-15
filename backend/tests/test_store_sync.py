@@ -510,8 +510,7 @@ def test_tiktok_post_signed_params_and_body_equal_sent(monkeypatch, caplog):
     monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
     cfg = {"app_key": "tt-key-post", "app_secret": "MUST_NOT_APPEAR_SECRET",
            "base_url": ""}
-    payload = {"page_size": 50, "create_time_ge": 1700000000,
-               "create_time_lt": 1700086400}
+    payload = {"create_time_ge": 1700000000, "create_time_lt": 1700086400}
 
     with caplog.at_level(logging.INFO):
         data = sync_mod._tiktok_post(
@@ -540,8 +539,12 @@ def test_tiktok_post_signed_params_and_body_equal_sent(monkeypatch, caplog):
         assert bytes(signed_body) == expected_body
         assert content == expected_body
         assert json.loads(content.decode("utf-8")) == payload, content
+        # page_size BUKAN field body — hanya query param ter-sign "20".
+        assert "page_size" not in json.loads(content.decode("utf-8")), content
         # Query terkirim persis seluruh parameter aktual + sign, tanpa tambahan.
-        assert set(params) == {"app_key", "timestamp", "shop_cipher", "sign"}, params
+        assert set(params) == {"app_key", "page_size", "timestamp",
+                               "shop_cipher", "sign"}, params
+        assert params["page_size"] == "20" and isinstance(params["page_size"], str), params
         assert params["app_key"] == "tt-key-post", params
         assert params["shop_cipher"] == "cipher-post-1", params
         assert "access_token" not in params, params
@@ -648,7 +651,10 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
         # shop_cipher adalah query parameter AKTUAL yang dikirim sekaligus
         # ikut ter-sign (bukan hanya di header) — yang di-sign = yang dikirim.
         assert params_p.get("shop_cipher") == "cipher-auto-9", params_p
-        assert set(params_p) == {"app_key", "timestamp", "shop_cipher", "sign"}, params_p
+        assert params_p.get("page_size") == "20", params_p
+        assert set(params_p) == {"app_key", "page_size", "timestamp",
+                                 "shop_cipher", "sign"}, params_p
+        assert "page_size" not in payload_p, payload_p
         expected_p = _expected_tiktok_sign(
             "MUST_NOT_APPEAR_SECRET", path_p, params_p, bytes(content_p))
         assert params_p.get("sign") == expected_p, (url_p, params_p)
