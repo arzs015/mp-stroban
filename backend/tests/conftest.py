@@ -4,6 +4,16 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+# Kunci enkripsi token KHUSUS TEST: app.utils kini menolak kunci kosong/
+# invalid (tidak ada fallback acak), jadi test menyuplai kunci Fernet
+# deterministik sendiri SEBELUM modul app apa pun diimpor. Setelan shell/CI
+# tetap menang (setdefault); nilai ini bukan kredensial produksi — jangan
+# pernah dipakai di luar test. Token dummy di bawah adalah ciphertext
+# contoh untuk seed, bukan hasil encrypt_token apa pun.
+from cryptography.fernet import Fernet
+import os
+os.environ.setdefault("TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode())
+
 from app.database import Base
 from app.models import Workspace, MarketplaceStore
 

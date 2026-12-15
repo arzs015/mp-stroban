@@ -1,3 +1,13 @@
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Muat backend/.env SEBELUM import router/database apa pun membakar nilai
+# dari os.environ (database.py membaca DATABASE_URL, utils.py membaca kunci
+# enkripsi token, router membaca kredensial partner). override=False agar
+# nilai yang sudah disetel shell/CI SELALU menang atas file .env.
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
+
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Dict
