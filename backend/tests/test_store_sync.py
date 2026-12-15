@@ -581,3 +581,76 @@ def test_shopee_sandbox_product_error_unknown_continues_to_orders(
     db.close()
 
 
+def test_shopee_zero_products_skips_get_item_base_info(
+    sync_client, monkeypatch, caplog
+):
+    """Toko Shopee 0 produk: get_item_base_info tak dipanggil, sync tetap sukses."""
+    client, factory = sync_client
+    store_id, _ws = _make_store(factory, platform="shopee", store_name="Shopee Shop 123456")
+    calls = []
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params):
+            calls.append((url, dict(params)))
+            if "get_item_list" in url:
+                # Jalur sukses normal dengan 0 produk (bukan error).
+                return _FakeResp({"error": "", "response": {"item": []}})
+            if "get_item_base_info" in url:
+                raise AssertionError("get_item_base_info must not be called for empty item list")
+            if "get_order_list" in url:
+                return _FakeResp({"error": "", "response": {"order_list": [{"order_sn": "ZERO-ORDER-1"}]}})
+            if "get_order_detail" in url:
+                return _FakeResp({"error": "", "response": {"order_info": [{
+                    "order_sn": "ZERO-ORDER-1", "order_status": "READY_TO_SHIP",
+                    "total_amount": 12000, "buyer_username": "buyer-zero",
+                    "create_time": 1767225600,
+                    "item_list": [{"item_sku": "ZERO-SKU", "model_quantity_purchased": 2,
+                                   "model_discounted_price": 6000}]}]}})
+            raise AssertionError(url)
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_PARTNER_KEY")
+    monkeypatch.setenv("SHOPEE_ENV", "sandbox")
+    monkeypatch.delenv("SHOPEE_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["products_synced"] == 0, body
+    assert body["orders_synced"] == 1, body
+    assert body["last_sync_at"]
+
+    # get_item_base_info tidak dipanggil sama sekali; pesanan tetap ditarik.
+    assert not any("get_item_base_info" in u for u, _ in calls), calls
+    assert any("get_item_list" in u for u, _ in calls), calls
+    assert any("get_order_list" in u for u, _ in calls), calls
+    assert any("get_order_detail" in u for u, _ in calls), calls
+
+    for secret in SENSITIVE:
+        assert secret not in r.text
+        assert secret not in caplog.text
+
+    from app.models import MarketplaceStore, Order, ProductSKU
+
+    db = factory()
+    assert db.query(ProductSKU).filter_by(store_id=store_id).count() == 0
+    assert db.query(Order).filter_by(store_id=store_id, order_sn="ZERO-ORDER-1").count() == 1
+    store = db.query(MarketplaceStore).filter_by(id=store_id).first()
+    assert store.last_sync_at is not None
+    db.close()
+
+

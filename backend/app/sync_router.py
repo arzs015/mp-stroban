@@ -196,7 +196,10 @@ def _fetch_shopee(store, access_token):
             raise
         _warn_sandbox_product_error_unknown(item_list_path)
         listing = {}
-    listed_items = [item for item in (listing.get("item") or [])
+    # Parser daftar item: item_ids diambil dari response.get("item", [])
+    # (item_id tiap item). Bila kosong, get_item_base_info tidak dipanggil
+    # sama sekali dan alur langsung lanjut ke get_order_list di bawah.
+    listed_items = [item for item in (listing.get("item", []) or [])
                     if item.get("item_id") is not None]
     item_ids = [item.get("item_id") for item in listed_items]
     products = []
