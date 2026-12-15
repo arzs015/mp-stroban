@@ -299,3 +299,56 @@ def test_sync_unknown_store_404_and_tiktok_without_cipher_skips(sync_client, mon
     assert r.json()["skipped"] is True
     assert "MUST_NOT_APPEAR_SECRET" not in r.text and "MUST_NOT_APPEAR_ACCESS" not in r.text
 
+
+def test_tiktok_refresh_expiry_absolute_timestamp(monkeypatch, caplog):
+    """Alur refresh: data _refresh_tiktok_token -> _tiktok_expires_at absolut."""
+    import app.oauth_router as oauth
+
+    captured = {}
+
+    class FakeResp:
+        is_error = False
+        status_code = 200
+
+        def json(self):
+            return {"code": 0, "message": "ok", "data": {
+                "access_token": "MUST_NOT_APPEAR_ACCESS",
+                "refresh_token": "MUST_NOT_APPEAR_REFRESH",
+                "access_token_expire_in": 1767225600,
+                "shop_cipher": "cipher-tt-1",
+            }}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, *, params):
+            captured["url"] = url
+            captured["params"] = params
+            return FakeResp()
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        token_data = oauth._refresh_tiktok_token("MUST_NOT_APPEAR_REFRESH_OLD")
+
+    assert captured["url"] == "https://auth.tiktok-shops.com/api/v2/token/refresh"
+    assert captured["params"]["grant_type"] == "refresh_token"
+
+    expires_at = oauth._tiktok_expires_at(token_data)
+    assert expires_at == datetime.fromtimestamp(1767225600, tz=timezone.utc)
+    assert expires_at.year == 2026  # bukan tahun 2083 hasil now+durasi
+
+    for secret in SENSITIVE + ("MUST_NOT_APPEAR_REFRESH_OLD",):
+        assert secret not in caplog.text
+
+
