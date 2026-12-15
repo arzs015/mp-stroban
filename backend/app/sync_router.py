@@ -380,32 +380,36 @@ def _tiktok_response_data(resp, path, sensitive_values):
 def _tiktok_post(cfg, path, access_token, shop_cipher, payload):
     """POST search TikTok ter-sign. Header/URL berisi token & sign: tak di-log.
 
-    Payload diserialisasi SEKALI menjadi body_bytes; byte yang sama yang
-    masuk rumus sign (body_bytes.decode("utf-8") di _tiktok_sign) dikirim
-    apa adanya lewat content=body_bytes + header content-type
-    application/json, sehingga byte terkirim identik dengan yang
-    ditandatangani.
+    Kontrak anti-106001 (sama seperti GET shops): payload diserialisasi
+    SEKALI menjadi ``body_str``/``body_bytes``; ``signed_params`` berisi
+    SELURUH query parameter aktual yang dikirim (``app_key``,
+    ``timestamp``, ``shop_cipher``) dan ditandatangani dengan
+    ``_tiktok_sign`` yang sama — ``body_str`` ditempel tepat di akhir base
+    string setelah query params terurut, sebelum dibungkus ``app_secret``.
+    Objek ``signed_params`` yang sama persis lalu ditambah ``sign`` dan
+    dikirim apa adanya lewat ``httpx.post(..., params=signed_params,
+    content=body_bytes, ...)`` — TIDAK memakai ``json=payload`` (yang akan
+    menserialisasi ulang). Mengembalikan ``data`` bila ``code == 0``.
     """
-    body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    stamp = str(int(time.time()))
-    query = {"app_key": cfg["app_key"], "timestamp": stamp}
-    signer_params = dict(query)
-    signer_params["shop_cipher"] = shop_cipher
-    sign = _tiktok_sign(cfg, path, signer_params, body_bytes)
-    params = dict(query)
-    params["sign"] = sign
-    headers = {"content-type": "application/json", "x-tts-access-token": access_token,
+    body_str = json.dumps(payload, separators=(",", ":"))
+    body_bytes = body_str.encode("utf-8")
+    signed_params = {"app_key": cfg["app_key"], "timestamp": str(int(time.time())),
+                     "shop_cipher": shop_cipher}
+    signed_params["sign"] = _tiktok_sign(cfg, path, signed_params, body_bytes)
+    headers = {"x-tts-access-token": access_token, "content-type": "application/json",
                "x-tts-shop-cipher": shop_cipher}
     try:
         with httpx.Client(timeout=20.0) as client:
-            resp = client.post(f"{_tiktok_api_base_url(cfg)}{path}", params=params,
-                               headers=headers, content=body_bytes)
+            resp = client.post(f"{_tiktok_api_base_url(cfg)}{path}",
+                               params=signed_params, headers=headers,
+                               content=body_bytes)
     except httpx.HTTPError as exc:
         logger.warning("TikTok sync transport failed path=%s error_type=%s",
                        path, type(exc).__name__)
         raise _sync_failed("TikTok") from None
     return _tiktok_response_data(
-        resp, path, (access_token, sign, cfg.get("app_secret"), cfg.get("app_key")))
+        resp, path, (access_token, signed_params["sign"],
+                     cfg.get("app_secret"), cfg.get("app_key")))
 
 
 _TIKTOK_SHOPS_PATH = "/authorization/202309/shops"

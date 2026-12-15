@@ -463,6 +463,100 @@ def test_tiktok_shops_request_signed_params_equal_sent_params(monkeypatch, caplo
         assert secret not in caplog.text
 
 
+def test_tiktok_post_signed_params_and_body_equal_sent(monkeypatch, caplog):
+    """POST TikTok: yang di-sign = yang dikirim (params + body), tanpa json=.
+
+    Mengunci kontrak anti-106001 jalur POST (products/orders search):
+    payload diserialisasi SEKALI (``separators=(",", ":")``); ``sign``
+    dihitung dengan ``_tiktok_sign`` yang sama atas ``signed_params``
+    berisi seluruh query parameter aktual (``app_key``, ``timestamp``,
+    ``shop_cipher``) dengan ``body_str`` ditempel di akhir base string;
+    request dikirim via ``content=body_bytes`` (bukan ``json=payload``)
+    dengan objek params yang sama persis yang ditandatangani (``is``) dan
+    byte body terkirim identik dengan body yang di-sign.
+    """
+    import app.sync_router as sync_mod
+
+    calls = []
+    signed_calls = []
+    original_sign = sync_mod._tiktok_sign
+
+    def capturing_sign(cfg, path, query_params, body_bytes=None):
+        signed_calls.append((dict(cfg), path, query_params, body_bytes))
+        return original_sign(cfg, path, query_params, body_bytes)
+
+    class FakeResp:
+        is_error = False
+        status_code = 200
+
+        def json(self):
+            return {"code": 0, "message": "ok", "data": {"ok": True}}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, *, params, headers, content):
+            calls.append((url, params, dict(headers), bytes(content)))
+            return FakeResp()
+
+    monkeypatch.setattr(sync_mod, "_tiktok_sign", capturing_sign)
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    cfg = {"app_key": "tt-key-post", "app_secret": "MUST_NOT_APPEAR_SECRET",
+           "base_url": ""}
+    payload = {"page_size": 50, "create_time_ge": 1700000000,
+               "create_time_lt": 1700086400}
+
+    with caplog.at_level(logging.INFO):
+        data = sync_mod._tiktok_post(
+            cfg, "/product/202309/products/search", "MUST_NOT_APPEAR_ACCESS",
+            "cipher-post-1", payload)
+        sync_mod._tiktok_post(
+            cfg, "/order/202309/orders/search", "MUST_NOT_APPEAR_ACCESS",
+            "cipher-post-1", payload)
+
+    assert data == {"ok": True}, data
+    assert len(calls) == 2 and len(signed_calls) == 2, (calls, signed_calls)
+    now = int(time.time())
+    paths = ["/product/202309/products/search", "/order/202309/orders/search"]
+    expected_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    for idx, (url, params, headers, content) in enumerate(calls):
+        assert url == f"https://open-api.tiktokglobalshop.com{paths[idx]}", url
+        assert headers == {"x-tts-access-token": "MUST_NOT_APPEAR_ACCESS",
+                           "content-type": "application/json",
+                           "x-tts-shop-cipher": "cipher-post-1"}, headers
+        # Objek yang ditandatangani adalah objek yang sama dengan yang dikirim.
+        signed_cfg, signed_path, signed_params, signed_body = signed_calls[idx]
+        assert signed_params is params
+        assert signed_path == paths[idx], signed_path
+        assert signed_cfg["app_secret"] == "MUST_NOT_APPEAR_SECRET", signed_cfg
+        # Body yang di-sign dan body yang dikirim identik (serialisasi tunggal).
+        assert bytes(signed_body) == expected_body
+        assert content == expected_body
+        assert json.loads(content.decode("utf-8")) == payload, content
+        # Query terkirim persis seluruh parameter aktual + sign, tanpa tambahan.
+        assert set(params) == {"app_key", "timestamp", "shop_cipher", "sign"}, params
+        assert params["app_key"] == "tt-key-post", params
+        assert params["shop_cipher"] == "cipher-post-1", params
+        assert "access_token" not in params, params
+        assert isinstance(params["timestamp"], str), params
+        assert abs(now - int(params["timestamp"])) <= 5, params
+        assert params["sign"] == original_sign(
+            cfg, paths[idx], params, expected_body), params
+        assert params["sign"] == _expected_tiktok_sign(
+            "MUST_NOT_APPEAR_SECRET", paths[idx], params, expected_body), params
+
+    for secret in ("MUST_NOT_APPEAR_ACCESS", "MUST_NOT_APPEAR_SECRET",
+                   "tt-key-post", calls[0][1]["sign"], calls[1][1]["sign"]):
+        assert secret not in caplog.text
+
+
 def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
     sync_client, monkeypatch, caplog
 ):
@@ -551,10 +645,12 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
         # byte yang sama inilah yang masuk rumus sign di bawah.
         assert bytes(content_p) == json.dumps(
             payload_p, separators=(",", ":")).encode("utf-8"), content_p
-        signer_params = dict(params_p)
-        signer_params["shop_cipher"] = "cipher-auto-9"  # ikut ter-sign, tak terkirim sebagai query
+        # shop_cipher adalah query parameter AKTUAL yang dikirim sekaligus
+        # ikut ter-sign (bukan hanya di header) — yang di-sign = yang dikirim.
+        assert params_p.get("shop_cipher") == "cipher-auto-9", params_p
+        assert set(params_p) == {"app_key", "timestamp", "shop_cipher", "sign"}, params_p
         expected_p = _expected_tiktok_sign(
-            "MUST_NOT_APPEAR_SECRET", path_p, signer_params, bytes(content_p))
+            "MUST_NOT_APPEAR_SECRET", path_p, params_p, bytes(content_p))
         assert params_p.get("sign") == expected_p, (url_p, params_p)
 
     # --- Cipher tersimpan ke store_name format aman ---
