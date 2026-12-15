@@ -166,6 +166,124 @@ def test_oauth_without_credentials_returns_503_honestly(monkeypatch):
     assert res.status_code == 503
 
 
+class _FakeShopeeResponse:
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return {
+            "error": 0,
+            "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+            "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+            "expire_in": 14400,
+        }
+
+
+def test_shopee_token_exchange_selects_base_url_from_env(monkeypatch, caplog):
+    """SHOPEE_ENV menjadi satu-satunya penentu host kecuali override eksplisit."""
+    import logging
+
+    import app.oauth_router as oauth
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            captured["timeout"] = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, params, json):
+            captured["url"] = url
+            captured["params"] = params
+            captured["json"] = json
+            return _FakeShopeeResponse()
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_IN_LOGS_KEY")
+    monkeypatch.delenv("SHOPEE_API_BASE_URL", raising=False)
+
+    cases = [
+        (None, oauth.SHOPEE_SANDBOX_BASE_URL),
+        ("sandbox", oauth.SHOPEE_SANDBOX_BASE_URL),
+        (" SANDBOX ", oauth.SHOPEE_SANDBOX_BASE_URL),
+        ("unknown", oauth.SHOPEE_SANDBOX_BASE_URL),
+        ("production", oauth.SHOPEE_PRODUCTION_BASE_URL),
+        (" PRODUCTION ", oauth.SHOPEE_PRODUCTION_BASE_URL),
+    ]
+    for env_value, expected_host in cases:
+        if env_value is None:
+            monkeypatch.delenv("SHOPEE_ENV", raising=False)
+        else:
+            monkeypatch.setenv("SHOPEE_ENV", env_value)
+        with caplog.at_level(logging.INFO):
+            result = oauth._exchange_shopee_token(
+                "MUST_NOT_APPEAR_IN_LOGS_CODE", 123456
+            )
+        assert captured["url"] == f"{expected_host}/api/v2/auth/token/get"
+        assert result["access_token"] == "MUST_NOT_APPEAR_IN_LOGS_ACCESS"
+
+    monkeypatch.setenv("SHOPEE_ENV", "production")
+    monkeypatch.setenv("SHOPEE_API_BASE_URL", "https://override.example.test/")
+    oauth._exchange_shopee_token("MUST_NOT_APPEAR_IN_LOGS_CODE", 123456)
+    assert captured["url"] == "https://override.example.test/api/v2/auth/token/get"
+
+    for secret in (
+        "MUST_NOT_APPEAR_IN_LOGS_KEY",
+        "MUST_NOT_APPEAR_IN_LOGS_CODE",
+        "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+        "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+    ):
+        assert secret not in caplog.text
+
+
+def test_shopee_token_exchange_failure_does_not_log_secrets(monkeypatch, caplog):
+    import logging
+
+    import app.oauth_router as oauth
+
+    class FailingResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"error": 1, "error_msg": "MUST_NOT_APPEAR_IN_LOGS_UPSTREAM"}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, params, json):
+            return FailingResponse()
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_IN_LOGS_KEY")
+    monkeypatch.setenv("SHOPEE_ENV", "sandbox")
+
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(Exception):
+            oauth._exchange_shopee_token("MUST_NOT_APPEAR_IN_LOGS_CODE", 123456)
+
+    for secret in (
+        "MUST_NOT_APPEAR_IN_LOGS_KEY",
+        "MUST_NOT_APPEAR_IN_LOGS_CODE",
+        "MUST_NOT_APPEAR_IN_LOGS_UPSTREAM",
+    ):
+        assert secret not in caplog.text
+
+
 def test_tiktok_webhook_signature_and_idempotency(monkeypatch):
     secret = "sandbox-tiktok-secret-qa"
     monkeypatch.setenv("TIKTOK_APP_SECRET", secret)

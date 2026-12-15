@@ -29,11 +29,32 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["oauth"])
 
 
+SHOPEE_SANDBOX_BASE_URL = "https://openplatform.sandbox.test-stable.shopee.sg"
+SHOPEE_PRODUCTION_BASE_URL = "https://partner.shopeemobile.com"
+
+
+def _shopee_env() -> str:
+    """Kembalikan environment Shopee yang aman: sandbox secara default.
+
+    Hanya nilai ``production`` (case-insensitive) yang memilih host produksi;
+    nilai kosong, tidak dikenal, atau sandbox selalu kembali ke sandbox agar
+    kegagalan konfigurasi tidak secara tidak sengaja memanggil produksi.
+    """
+    env = (os.getenv("SHOPEE_ENV") or "sandbox").strip().lower()
+    return "production" if env == "production" else "sandbox"
+
+
 def _shopee_cfg() -> Dict[str, Optional[str]]:
+    env = _shopee_env()
+    configured_base_url = (os.getenv("SHOPEE_API_BASE_URL") or "").strip().rstrip("/")
+    base_url = configured_base_url or (
+        SHOPEE_PRODUCTION_BASE_URL if env == "production" else SHOPEE_SANDBOX_BASE_URL
+    )
     return {
         "partner_id": os.getenv("SHOPEE_PARTNER_ID"),
         "partner_key": os.getenv("SHOPEE_PARTNER_KEY"),
-        "base_url": os.getenv("SHOPEE_API_BASE_URL") or "https://partner.shopeemobile.com",
+        "env": env,
+        "base_url": base_url,
     }
 
 
