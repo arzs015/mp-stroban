@@ -1,26 +1,27 @@
 # Active Context (Papan Serah Terima Agent)
 
-- **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
-- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (Plan Mode) atau UI & PROMPT / Groq & Gemini (bersama Dyad)
+- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (Plan Mode)
 - **Selesai Dikerjakan**:
-  - Panel chat analitik Stroban di `frontend/stroban-ui/src/components/dashboard/assistant-chat.tsx` memanggil `apiClient.askAssistant()` ke endpoint `POST /api/v1/assistant/chat`; pertanyaan cepat mencakup SKU rugi minggu ini, iklan boros tanpa penjualan, usulan harga/stok/budget.
-  - Usulan AI ditampilkan sebagai kartu konfirmasi `pending_approval` dengan perbandingan nilai lama vs nilai baru, masa berlaku, dan tombol Setujui & Terapkan / Batalkan; demo tidak pernah memalsukan status `executed`.
-  - `apiClient.askAssistant(messages)` di `frontend/stroban-ui/src/lib/api.ts` dengan mapping usulan ke `pending_approval` dan fallback demo yang ditandai `isDemo`.
-  - Label UI baru disimpan di dictionary i18n (`id`, `en`, `zh`) dengan nama merek **Stroban**; build frontend `npm run build` sukses (1726 modules transformed).
-  - Prompt `backend/prompts/analyst.md`, `ads_auditor.md`, `action_proposer.md` selaras dengan tool `read_sku_profit`, `read_ad_burn`, `propose_write_action`, `execute_approved_action` (tanggal & mata uang, fakta vs asumsi, larangan klaim `executed` sebelum backend).
-  - Status tes: `pytest backend/tests/` **20 passed**; tidak ada file Python di luar `backend/prompts/` yang diubah.
+  - `backend/tests/test_ai_router.py` (baru, 13 kasus): AIRouter memakai kunci hanya dari environment variable (`GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`); retry + backoff per provider; fallback berurutan saat quota/rate limit habis (OpenRouter -> Groq -> Gemini); timeout/rate-limit memicu fallback; kegagalan total tidak pernah memalsukan sukses maupun status `executed`; log router tidak pernah membocorkan nilai kunci API; guardrail statis: modul router tidak menyentuh status approval (`executed`/`pending_approval`) sama sekali; sumber kode hanya menggunakan `os.getenv` tanpa literal kunci.
+  - `backend/tests/test_credential_safety.py` (baru, 6 kasus): tidak ada API key/bearer token mentah di `backend/app/` maupun `backend/prompts/`; `memory-bank/activeContext.md` tidak memuat nilai kunci sebarang; token OAuth di `seed.py` selalu melalui `encrypt_token()`, bukan plaintext; skema `ApprovalActionResponse` tidak memuat kolom token OAuth; tripwire: server MCP & bearer token per workspace BELUM diimplementasikan di Sprint 3 (route saat ini tidak membaca header `Authorization`/`Security`).
+  - Verifikasi rentang tes Sprint 2 sebelumnya tetap lulus: **38 dari 38 tes lulus (`100% passed`)** via `pytest backend/tests/` di `backend/.venv`, semua menggunakan data mock (tanpa menyentuh toko produksi maupun API berbayar asli).
+  - Kontrak endpoint asisten verifikasi: frontend memanggil `POST /api/v1/assistant/chat` (`api.ts:617`, selaras dengan kontrak `activeContext.md`); `POST /api/v1/assistant/query` tidak ada di mana pun; backend Sprint 2 hanya mengekspos `GET /health` dan `POST /api/v1/approvals/propose` → endpoint asisten BELUM ada, frontend selalu fallback demo (`isDemoMode`). Selain itu: `frontend/stroban-ui/src/components/dashboard/api-config-modal.tsx:43` memanggil `GET /api/v1/health` padahal backend menyediakan `GET /health` (apiClient.healthCheck sudah benar) → tombol tes koneksi selalu gagal terhadap backend lokal.
+  - Urutan fallback AI: implementasi saat ini **OpenRouter -> Groq -> Gemini**, berbeda dari tiket QA Sprint 3 (Groq -> Gemini -> OpenRouter) dan rule `.clinerules/04-qa-tester-agent.md` (Gemini -> OpenRouter -> Groq) — butuh arbitrase Manajer Agent; tes mengunci perilaku terkini sehingga perubahan urutan di masa depan akan tertangkap.
+  - Server MCP & bearer token per workspace belum diimplementasikan di backend -> isolasi belum dapat diverifikasi oleh tes; tripwire tes dipasang sebagai reminder bahwa ketika Agent 2 mengimplementasikan MCP, tes ini harus diganti dengan uji isolasi per workspace yang sebenarnya.
+  - Semua tes baru menggunakan mock — tidak ada pemanggilan API berbayar asli atau toko produksi.
 - **Kontrak Aktif**:
   - Tabel: `approval_actions` (`id` UUID, `workspace_id` UUID, `store_id` UUID, `action_type` VARCHAR, `payload_before` JSON, `payload_after` JSON, `status` VARCHAR default `pending_approval`, `idempotency_key` VARCHAR UNIQUE, `created_at` TIMESTAMPTZ, `executed_at` TIMESTAMPTZ).
-  - Endpoint asisten `POST /api/v1/assistant/chat`: request `{messages: [{role, content}]}`; response `{message, dateRange?, currency?, facts?, assumptions?, proposedActions[], isDemo}`. Usulan AI selalu masuk sebagai kartu `pending_approval` sebelum `proposeApproval`/`approveApproval`/`cancelApproval` menangani state machine.
-  - Endpoint `POST /api/v1/approvals/propose`:
-    - Request: `{"workspace_id": str, "store_id": str, "action_type": str, "payload_before": dict, "payload_after": dict, "idempotency_key": str}`
-    - Response (201): objek `ApprovalActionResponse` berstatus `pending_approval`.
-    - Error: `409` (idempotency key konflik), `404` (store tidak ditemukan / salah tenant), `422` (action_type tidak didukung).
-- **Tugas Berikutnya**:
-  - 1. Aktifkan **Manajer Agent** (`Plan Mode`, provider **Gemini**) untuk meninjau hasil QA Sprint 2 dan merencanakan implementasi endpoint list backend (`GET /api/v1/stores/connections`, `GET /api/v1/approvals`).
-  - 2. Lanjutkan pengembangan antarmuka React di `frontend/stroban-ui/` bersama Dyad / Agent 3.
-  - 3. Lakukan pengujian end-to-end integrasi frontend dan backend FastAPI secara lokal di port 8000.
+  - Endpoint `POST /api/v1/approvals/propose`: request `{workspace_id, store_id, action_type, payload_before, payload_after, idempotency_key}`; response 201 status `pending_approval`; error: `409` konflik key, `404` store tidak ditemukan/salah tenant, `422` tipe aksi tidak didukung. Setiap record baru selalu `pending_approval`.
+  - Router AI `AIRouter.call_llm(prompt, system_prompt=None, max_retries=2)` -> `{"provider","response","success"}` atau `{"provider":"none","response":<pesan>, "success":False,"errors":[...]}`; kunci hanya dari env `GEMINI_API_KEY`/`GROQ_API_KEY`/`OPENROUTER_API_KEY`; urutan fallback saat ini **OpenRouter -> Groq -> Gemini**.
+  - Endpoint asisten `POST /api/v1/assistant/chat` (kontrak UI: request `{messages:[{role,content}]}`, response `{message, dateRange?, currency?, facts?, assumptions?, proposedActions[], isDemo}`) -- **BELUM diimplementasikan backend**.
+  - Endpoint health backend: `GET /health` (modal frontend seharusnya pakai `apiClient.healthCheck()`/`GET /health`, bukan `/api/v1/health`).
+- **Tugas Berikutnya** (maks 3 langkah):
+  1. **Manajer Agent** (Plan, Gemini): putuskan urutan fallback kanonik (3 sumber bertentangan) dan desain server MCP + bearer token per workspace; buka tiket untuk Agent 2.
+  2. **Agent 2** (Back End & SQL, OpenRouter/Groq): implementasikan `POST /api/v1/assistant/chat` sesuai kontrak UI (bukan `/query`), `GET /api/v1/stores/connections`, `GET /api/v1/approvals`, serta MCP bearer auth + integrasi `ai_router` ke endpoint asisten; pastikan kegagalan router tidak memalsukan `executed`.
+  3. **Agent 3** (UI & PROMPT): samakan tombol tes koneksi di `api-config-modal.tsx:43` ke `GET /health` (gunakan `apiClient.healthCheck()` atau `GET /health` langsung).
 - **Risiko / Approval Gate**:
-  - Semua mutasi marketplace (harga, stok, anggaran iklan, target ROAS) dilarang langsung dieksekusi; wajib melalui rekam jejak `pending_approval` -> `approved` -> `executed`.
-  - Token OAuth Shopee/TikTok wajib terenkripsi di database dan tidak boleh tercatat di log atau prompt LLM.
-  - Nilai moneter wajib konsisten menggunakan `Decimal` / `NUMERIC(18,2)`.
+  - Semua mutasi marketplace melalui `pending_approval -> approved -> executed`; tidak ada endpoint mengeksekusi langsung (hanya `propose` yang ada, selalu `pending_approval`).
+  - Token OAuth Shopee/TikTok terenkripsi di DB, tidak dicatat log/prompt LLM; tes kredensial memastikan tidak ada API key/bearer mentah di kode, test, memory-bank.
+  - Nilai moneter `Decimal` / `NUMERIC(18,2)`; router AI tidak menyentuh status approval.
+  - `test_db_tmp.db` artefak tes terlacak Git (hygiene catatan saja, tidak di-commit dalam sesi ini).
