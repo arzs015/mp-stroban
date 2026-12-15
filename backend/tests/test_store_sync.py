@@ -15,6 +15,7 @@
 import hashlib
 import hmac
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -229,6 +230,28 @@ def test_shopee_sync_sandbox_idempotent_and_secret_safe(sync_client, monkeypatch
         and "item_id" not in p
         for p in base_info_calls
     ), base_info_calls
+    # Penarikan pesanan: satu get_order_list (create_time, 14 hari, 50) +
+    # satu get_order_detail batch per sync (test memanggil sync 2x).
+    order_list_calls = [p for u, p in calls if "get_order_list" in u]
+    assert len(order_list_calls) == 2, order_list_calls
+    assert all(
+        p.get("time_range_field") == "create_time"
+        and "time_range_type" not in p
+        and p.get("page_size") == 50
+        and isinstance(p.get("time_from"), int)
+        and isinstance(p.get("time_to"), int)
+        and p["time_to"] - p["time_from"] == 14 * 86400
+        for p in order_list_calls
+    ), order_list_calls
+    order_detail_calls = [p for u, p in calls if "get_order_detail" in u]
+    assert len(order_detail_calls) == 2, order_detail_calls
+    assert all(
+        p.get("order_sn_list") == "250101ABC"
+        and isinstance(p.get("order_sn_list"), str)
+        and "order_sn" not in p
+        and p.get("response_optional_fields") == "item_list,total_amount,buyer_user_id"
+        for p in order_detail_calls
+    ), order_detail_calls
     for secret in SENSITIVE:
         assert secret not in r1.text and secret not in r2.text
         assert secret not in caplog.text
@@ -377,8 +400,12 @@ def _expected_shopee_shop_sign(partner_id, partner_key, waypoint, timestamp, acc
     return hmac.new(str(partner_key).encode(), base, hashlib.sha256).hexdigest()
 
 
-def test_shopee_shop_level_sign_and_15day_windows(sync_client, monkeypatch, caplog):
-    """Sign shop-level + host sandbox + jendela get_order_list <=15 hari."""
+def test_shopee_shop_level_sign_and_order_window_params(sync_client, monkeypatch, caplog):
+    """Sign shop-level + host sandbox + parameter get_order_list (create_time/14 hari/50).
+
+    Sekaligus mengunci short-circuit: order_list kosong -> get_order_detail
+    tidak dipanggil sama sekali (menghindari error_param).
+    """
     client, factory = sync_client
     store_id, _ws = _make_store(factory, platform="shopee", store_name="Shopee Shop 123456")
     calls = []
@@ -401,6 +428,8 @@ def test_shopee_shop_level_sign_and_15day_windows(sync_client, monkeypatch, capl
             if "get_order_list" in url:
                 order_list_calls.append(dict(params))
                 return _FakeResp({"error": "", "response": {"order_list": []}})
+            if "get_order_detail" in url:
+                raise AssertionError("get_order_detail must not be called for empty order_list")
             raise AssertionError(url)
 
     import app.sync_router as sync_mod
@@ -430,12 +459,18 @@ def test_shopee_shop_level_sign_and_15day_windows(sync_client, monkeypatch, capl
         assert params["partner_id"] == "12345"
         assert params["shop_id"] == 123456
 
-    # Lookback 30 hari dipecah menjadi 2 request, masing-masing <=15 hari.
-    assert len(order_list_calls) == 2, order_list_calls
-    for params in order_list_calls:
-        assert 0 < params["time_to"] - params["time_from"] <= 15 * 86400, params
-    assert order_list_calls[0]["time_to"] <= order_list_calls[1]["time_from"]
-    assert order_list_calls[1]["time_to"] - order_list_calls[0]["time_from"] == 30 * 86400
+    # Satu panggilan get_order_list: time_range_field=create_time,
+    # time_from=now-14 hari, time_to=now (int detik), page_size=50.
+    assert len(order_list_calls) == 1, order_list_calls
+    params = order_list_calls[0]
+    assert params.get("time_range_field") == "create_time", params
+    assert "time_range_type" not in params, params
+    assert params.get("page_size") == 50, params
+    assert isinstance(params.get("time_from"), int) and isinstance(params.get("time_to"), int), params
+    assert params["time_to"] - params["time_from"] == 14 * 86400, params
+    assert abs(int(time.time()) - params["time_to"]) <= 5, params
+    # order_list kosong -> get_order_detail tidak dipanggil sama sekali.
+    assert not any("get_order_detail" in u for u, _ in calls), calls
 
     for secret in SENSITIVE:
         assert secret not in r.text
@@ -563,6 +598,26 @@ def test_shopee_sandbox_product_error_unknown_continues_to_orders(
     assert any("get_order_list" in u for u, _ in calls), calls
     assert any("get_order_detail" in u for u, _ in calls), calls
 
+    # get_order_list wajib create_time/14 hari/page_size=50; detail batch via order_sn_list.
+    order_list_calls = [p for u, p in calls if "get_order_list" in u]
+    assert order_list_calls and all(
+        p.get("time_range_field") == "create_time"
+        and "time_range_type" not in p
+        and p.get("page_size") == 50
+        and isinstance(p.get("time_from"), int)
+        and isinstance(p.get("time_to"), int)
+        and p["time_to"] - p["time_from"] == 14 * 86400
+        for p in order_list_calls
+    ), order_list_calls
+    order_detail_calls = [p for u, p in calls if "get_order_detail" in u]
+    assert order_detail_calls and all(
+        p.get("order_sn_list") == "SBX-ORDER-1"
+        and isinstance(p.get("order_sn_list"), str)
+        and "order_sn" not in p
+        and p.get("response_optional_fields") == "item_list,total_amount,buyer_user_id"
+        for p in order_detail_calls
+    ), order_detail_calls
+
     # Daftar item kosong -> get_item_base_info tidak pernah dipanggil.
     assert not any("get_item_base_info" in u for u, _ in calls), calls
 
@@ -639,6 +694,26 @@ def test_shopee_zero_products_skips_get_item_base_info(
     assert any("get_item_list" in u for u, _ in calls), calls
     assert any("get_order_list" in u for u, _ in calls), calls
     assert any("get_order_detail" in u for u, _ in calls), calls
+
+    # Parameter pesanan wajib (create_time/14 hari/50 + order_sn_list batch).
+    order_list_calls = [p for u, p in calls if "get_order_list" in u]
+    assert order_list_calls and all(
+        p.get("time_range_field") == "create_time"
+        and "time_range_type" not in p
+        and p.get("page_size") == 50
+        and isinstance(p.get("time_from"), int)
+        and isinstance(p.get("time_to"), int)
+        and p["time_to"] - p["time_from"] == 14 * 86400
+        for p in order_list_calls
+    ), order_list_calls
+    order_detail_calls = [p for u, p in calls if "get_order_detail" in u]
+    assert order_detail_calls and all(
+        p.get("order_sn_list") == "ZERO-ORDER-1"
+        and isinstance(p.get("order_sn_list"), str)
+        and "order_sn" not in p
+        and p.get("response_optional_fields") == "item_list,total_amount,buyer_user_id"
+        for p in order_detail_calls
+    ), order_detail_calls
 
     for secret in SENSITIVE:
         assert secret not in r.text

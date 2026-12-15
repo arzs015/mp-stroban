@@ -34,7 +34,7 @@ router = APIRouter(tags=["sync"])
 _MAX_ITEMS = 100
 _MAX_ORDERS = 100
 _ORDER_LOOKBACK_DAYS = 30
-_SHOPEE_ORDER_WINDOW_DAYS = 15  # Shopee v2: time_to - time_from <= 15 hari per request
+_SHOPEE_ORDER_LOOKBACK_DAYS = 14  # get_order_list: time_from = now - 14 hari (satu jendela)
 
 
 def _decimal(value: Any) -> Decimal:
@@ -250,43 +250,56 @@ def _fetch_shopee(store, access_token):
     # dan alur langsung lanjut ke penarikan pesanan di bawah.
 
     now_ts = int(time.time())
-    # Shopee v2 membatasi time_to - time_from <= 15 hari per request, jadi
-    # jendela lookback dipecah menjadi potongan <=15 hari yang berurutan.
-    window_seconds = _SHOPEE_ORDER_WINDOW_DAYS * 86400
+    # Satu panggilan get_order_list: parameter wajib time_range_field=
+    # "create_time", time_from=now-14 hari, time_to=now (Unix detik int),
+    # page_size=50. (Nama lama "time_range_type"/"update_time" tidak dipakai.)
+    order_chunk = _shopee_get(cfg, "/api/v2/order/get_order_list", access_token, shop_id,
+        {"time_range_field": "create_time",
+         "time_from": now_ts - _SHOPEE_ORDER_LOOKBACK_DAYS * 86400,
+         "time_to": now_ts, "page_size": 50})
     order_entries = []
     seen_order_sn = set()
-    window_from = now_ts - _ORDER_LOOKBACK_DAYS * 86400
-    while window_from < now_ts:
-        window_to = min(window_from + window_seconds, now_ts)
-        chunk = _shopee_get(cfg, "/api/v2/order/get_order_list", access_token, shop_id,
-            {"time_range_type": "update_time", "time_from": window_from,
-             "time_to": window_to, "page_size": _MAX_ORDERS, "offset": 0})
-        for entry in chunk.get("order_list") or []:
-            sn_value = entry.get("order_sn")
-            if sn_value and sn_value not in seen_order_sn:
-                seen_order_sn.add(sn_value)
-                order_entries.append(entry)
-        window_from = window_to
-    orders = []
-    for entry in order_entries[:_MAX_ORDERS]:
-        sn = entry.get("order_sn")
-        if not sn:
+    for entry in order_chunk.get("order_list") or []:
+        if not isinstance(entry, dict):
             continue
+        sn_value = entry.get("order_sn")
+        if sn_value and sn_value not in seen_order_sn:
+            seen_order_sn.add(sn_value)
+            order_entries.append(entry)
+    orders = []
+    if order_entries:
+        # Satu panggilan batch get_order_detail: order_sn_list string koma
+        # maks 50 SN pertama + field opsional item_list/total_amount/
+        # buyer_user_id. Bila order_list kosong panggilan ini dilewati
+        # sama sekali (menghindari error_param dari parameter kosong).
+        order_sns = [entry.get("order_sn") for entry in order_entries[:_MAX_ORDERS]]
         detail = _shopee_get(cfg, "/api/v2/order/get_order_detail", access_token, shop_id,
-            {"order_sn": sn, "response_optional_fields": "item_list,buyer_username"})
-        info = (detail.get("order_info") or [{}])[0] if detail else {}
-        items = [{"sku_code": _str(it.get("item_sku") or it.get("model_sku") or it.get("item_id") or ""),
-                  "quantity": _int(it.get("model_quantity_purchased") or it.get("quantity") or 1),
-                  "unit_price": _decimal(it.get("model_discounted_price") or it.get("model_original_price"))}
-                 for it in (info.get("item_list") or [])]
-        ts = _int(info.get("create_time"))
-        orders.append({"order_sn": _str(info.get("order_sn") or sn, 100),
-            "buyer_username": _str(info.get("buyer_username"), 100) or None,
-            "order_status": _str(info.get("order_status") or "UNKNOWN", 50),
-            "total_amount": _decimal(info.get("total_amount")),
-            "shipping_fee": _decimal(info.get("seller_shipping_fee") or info.get("actual_shipping_fee")),
-            "occurred_at": datetime.fromtimestamp(ts, tz=timezone.utc) if ts > 0 else datetime.now(timezone.utc),
-            "items": items})
+            {"order_sn_list": ",".join(str(s) for s in order_sns[:50]),
+             "response_optional_fields": "item_list,total_amount,buyer_user_id"})
+        infos_by_sn = {info.get("order_sn"): info
+                       for info in (detail.get("order_info") or [])
+                       if isinstance(info, dict) and info.get("order_sn") is not None}
+        for entry in order_entries[:_MAX_ORDERS]:
+            sn = entry.get("order_sn")
+            if not sn:
+                continue
+            info = infos_by_sn.get(sn) or {}
+            if not infos_by_sn and len(order_entries) == 1:
+                # Bentuk lama satu pesanan tanpa pembeda order_sn.
+                all_info = detail.get("order_info") or []
+                info = all_info[0] if all_info else {}
+            items = [{"sku_code": _str(it.get("item_sku") or it.get("model_sku") or it.get("item_id") or ""),
+                      "quantity": _int(it.get("model_quantity_purchased") or it.get("quantity") or 1),
+                      "unit_price": _decimal(it.get("model_discounted_price") or it.get("model_original_price"))}
+                     for it in (info.get("item_list") or [])]
+            ts = _int(info.get("create_time"))
+            orders.append({"order_sn": _str(info.get("order_sn") or entry.get("order_sn") or sn, 100),
+                "buyer_username": _str(info.get("buyer_username"), 100) or None,
+                "order_status": _str(info.get("order_status") or entry.get("order_status") or "UNKNOWN", 50),
+                "total_amount": _decimal(info.get("total_amount") or entry.get("total_amount")),
+                "shipping_fee": _decimal(info.get("seller_shipping_fee") or info.get("actual_shipping_fee")),
+                "occurred_at": datetime.fromtimestamp(ts, tz=timezone.utc) if ts > 0 else datetime.now(timezone.utc),
+                "items": items})
     return {"products": products, "orders": orders}
 
 # --- TikTok Shop (Partner API v2, read-only) ----------------------------------
