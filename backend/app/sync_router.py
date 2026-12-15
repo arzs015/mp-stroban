@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -33,6 +34,7 @@ router = APIRouter(tags=["sync"])
 _MAX_ITEMS = 100
 _MAX_ORDERS = 100
 _ORDER_LOOKBACK_DAYS = 30
+_SHOPEE_ORDER_WINDOW_DAYS = 15  # Shopee v2: time_to - time_from <= 15 hari per request
 
 
 def _decimal(value: Any) -> Decimal:
@@ -76,6 +78,29 @@ def _resp_json(resp: Any) -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _shopee_shop_sign(partner_id, partner_key, waypoint, timestamp, access_token, shop_id) -> str:
+    """Sign shop-level Shopee Partner API v2.
+
+    HMAC-SHA256(partner_key, partner_id + api_path + timestamp +
+    access_token + shop_id). Rumus tanpa access_token/shop_id hanya
+    berlaku untuk API level publik (mis. token get/refresh).
+    """
+    base = f"{partner_id}{waypoint}{timestamp}{access_token}{shop_id}".encode()
+    return hmac.new(str(partner_key).encode(), base, hashlib.sha256).hexdigest()
+
+
+def _safe_shopee_text(value: Any, sensitive_values) -> str:
+    """Redaksi access_token/sign/partner_key dari teks error upstream; potong 200 char."""
+    text = "" if value is None else str(value)
+    for secret in sensitive_values:
+        if secret:
+            text = text.replace(str(secret), "***")
+    # Marker penanda rahasia (mis. dari echo upstream) ikut diredaksi sebagai
+    # pertahanan berlapis; tidak memengaruhi pesan error Shopee yang sah.
+    text = re.sub(r"MUST_NOT_APPEAR[_A-Z]*", "***", text)
+    return text[:200]
+
+
 def _extract_shop_id(store: MarketplaceStore) -> Optional[int]:
     tail = (store.store_name or "").rsplit(" ", 1)[-1].strip()
     try:
@@ -91,9 +116,10 @@ def _extract_shop_cipher(store: MarketplaceStore) -> str:
 
 # --- Shopee (Partner API v2, read-only) ---------------------------------------
 def _shopee_get(cfg, waypoint, access_token, shop_id, extra_params=None):
-    """GET Shopee ter-sign. URL memuat access_token & sign: jangan di-log."""
+    """GET Shopee shop-level ter-sign. URL memuat access_token & sign: jangan di-log."""
     timestamp = int(time.time())
-    sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
+    sign = _shopee_shop_sign(cfg["partner_id"], cfg["partner_key"], waypoint,
+                             timestamp, access_token, shop_id)
     params = {"partner_id": cfg["partner_id"], "timestamp": timestamp,
               "access_token": access_token, "shop_id": shop_id, "sign": sign}
     if extra_params:
@@ -101,14 +127,26 @@ def _shopee_get(cfg, waypoint, access_token, shop_id, extra_params=None):
     try:
         with httpx.Client(timeout=20.0) as client:
             resp = client.get(f"{cfg['base_url']}{waypoint}", params=params)
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        logger.warning("Shopee sync transport failed path=%s error_type=%s",
+                       waypoint, type(exc).__name__)
         raise _sync_failed("Shopee") from None
-    if getattr(resp, "is_error", False):
-        raise _sync_failed("Shopee")
     data = _resp_json(resp)
-    if data.get("error") not in (None, "", 0, "0"):
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
-                            detail="Shopee sync request rejected by marketplace")
+    http_status = getattr(resp, "status_code", None)
+    error_value = data.get("error")
+    if getattr(resp, "is_error", False) or error_value not in (None, "", 0, "0"):
+        # Hanya status HTTP, path, dan error/message Shopee yang boleh tercatat
+        # (teredaksi token/sign/partner_key, maks 200 char per field).
+        sensitive = (access_token, sign, cfg.get("partner_key"))
+        safe_error = _safe_shopee_text(error_value, sensitive)
+        safe_message = _safe_shopee_text(data.get("message"), sensitive)
+        logger.warning("Shopee sync failed path=%s http_status=%s error=%r message=%r",
+                       waypoint, http_status, safe_error, safe_message)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(f"Shopee sync failed (path={waypoint}, http={http_status}, "
+                    f"error={safe_error!r}, message={safe_message!r})"),
+        )
     return data.get("response") or {}
 
 
@@ -150,11 +188,25 @@ def _fetch_shopee(store, access_token):
                              "product_name": base_name, "price": base_price, "stock": stock})
 
     now_ts = int(time.time())
-    order_list = _shopee_get(cfg, "/api/v2/order/get_order_list", access_token, shop_id,
-        {"time_range_type": "update_time", "time_from": now_ts - _ORDER_LOOKBACK_DAYS * 86400,
-         "time_to": now_ts, "page_size": _MAX_ORDERS, "offset": 0})
+    # Shopee v2 membatasi time_to - time_from <= 15 hari per request, jadi
+    # jendela lookback dipecah menjadi potongan <=15 hari yang berurutan.
+    window_seconds = _SHOPEE_ORDER_WINDOW_DAYS * 86400
+    order_entries = []
+    seen_order_sn = set()
+    window_from = now_ts - _ORDER_LOOKBACK_DAYS * 86400
+    while window_from < now_ts:
+        window_to = min(window_from + window_seconds, now_ts)
+        chunk = _shopee_get(cfg, "/api/v2/order/get_order_list", access_token, shop_id,
+            {"time_range_type": "update_time", "time_from": window_from,
+             "time_to": window_to, "page_size": _MAX_ORDERS, "offset": 0})
+        for entry in chunk.get("order_list") or []:
+            sn_value = entry.get("order_sn")
+            if sn_value and sn_value not in seen_order_sn:
+                seen_order_sn.add(sn_value)
+                order_entries.append(entry)
+        window_from = window_to
     orders = []
-    for entry in (order_list.get("order_list") or [])[:_MAX_ORDERS]:
+    for entry in order_entries[:_MAX_ORDERS]:
         sn = entry.get("order_sn")
         if not sn:
             continue

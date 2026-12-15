@@ -12,6 +12,8 @@
 - test_tiktok_sync_*: jalur TikTok ter-sign (mock httpx) meng-upsert data dan
   tidak membocorkan access_token/app_secret/sign.
 """
+import hashlib
+import hmac
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -350,5 +352,133 @@ def test_tiktok_refresh_expiry_absolute_timestamp(monkeypatch, caplog):
 
     for secret in SENSITIVE + ("MUST_NOT_APPEAR_REFRESH_OLD",):
         assert secret not in caplog.text
+
+
+
+def _expected_shopee_shop_sign(partner_id, partner_key, waypoint, timestamp, access_token, shop_id):
+    base = f"{partner_id}{waypoint}{timestamp}{access_token}{shop_id}".encode()
+    return hmac.new(str(partner_key).encode(), base, hashlib.sha256).hexdigest()
+
+
+def test_shopee_shop_level_sign_and_15day_windows(sync_client, monkeypatch, caplog):
+    """Sign shop-level + host sandbox + jendela get_order_list <=15 hari."""
+    client, factory = sync_client
+    store_id, _ws = _make_store(factory, platform="shopee", store_name="Shopee Shop 123456")
+    calls = []
+    order_list_calls = []
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params):
+            calls.append((url, dict(params)))
+            if "get_item_list" in url:
+                return _FakeResp({"error": "", "response": {"item": []}})
+            if "get_order_list" in url:
+                order_list_calls.append(dict(params))
+                return _FakeResp({"error": "", "response": {"order_list": []}})
+            raise AssertionError(url)
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_PARTNER_KEY")
+    monkeypatch.setenv("SHOPEE_ENV", "sandbox")
+    monkeypatch.delenv("SHOPEE_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
+    assert r.status_code == 200, r.text
+
+    assert calls and all(
+        u.startswith("https://openplatform.sandbox.test-stable.shopee.sg/api/v2/")
+        for u, _ in calls
+    ), calls
+
+    for url, params in calls:
+        waypoint = url.replace("https://openplatform.sandbox.test-stable.shopee.sg", "")
+        expected = _expected_shopee_shop_sign(
+            params["partner_id"], "MUST_NOT_APPEAR_PARTNER_KEY", waypoint,
+            params["timestamp"], "MUST_NOT_APPEAR_ACCESS", params["shop_id"],
+        )
+        assert params["sign"] == expected, (url, params)
+        assert params["partner_id"] == "12345"
+        assert params["shop_id"] == 123456
+
+    # Lookback 30 hari dipecah menjadi 2 request, masing-masing <=15 hari.
+    assert len(order_list_calls) == 2, order_list_calls
+    for params in order_list_calls:
+        assert 0 < params["time_to"] - params["time_from"] <= 15 * 86400, params
+    assert order_list_calls[0]["time_to"] <= order_list_calls[1]["time_from"]
+    assert order_list_calls[1]["time_to"] - order_list_calls[0]["time_from"] == 30 * 86400
+
+    for secret in SENSITIVE:
+        assert secret not in r.text
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("http_error", [False, True])
+def test_shopee_error_logged_safely(sync_client, monkeypatch, caplog, http_error):
+    """Error Shopee: hanya status/path/error/message; token/sign/key tak bocor."""
+    client, factory = sync_client
+    store_id, _ws = _make_store(factory, platform="shopee", store_name="Shopee Shop 123456")
+    sign_seen = {}
+
+    class ErrResp(_FakeResp):
+        pass
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params):
+            sign_seen["sign"] = params.get("sign")
+            resp = _FakeResp({
+                "error": "error_sign",
+                "message": (
+                    "invalid sign MUST_NOT_APPEAR_SIGN MUST_NOT_APPEAR_ACCESS "
+                    "MUST_NOT_APPEAR_PARTNER_KEY " + str(params.get("sign"))
+                ),
+            })
+            resp.is_error = http_error
+            resp.status_code = 401 if http_error else 200
+            return resp
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_PARTNER_KEY")
+    monkeypatch.setenv("SHOPEE_ENV", "sandbox")
+    monkeypatch.delenv("SHOPEE_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
+
+    assert r.status_code == 502, r.text
+    detail = r.json()["detail"]
+    assert "/api/v2/product/get_item_list" in detail
+    assert f"http={401 if http_error else 200}" in detail
+    assert "error_sign" in detail
+    assert "invalid sign" in detail
+    for secret in SENSITIVE + (str(sign_seen.get("sign")),):
+        assert secret not in detail
+        assert secret not in r.text
+        assert secret not in caplog.text
+    assert "error_sign" in caplog.text
 
 
