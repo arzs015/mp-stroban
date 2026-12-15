@@ -215,6 +215,217 @@ def test_tiktok_oauth_callback_uses_authorized_code(monkeypatch):
     assert body["success"] is True and body["platform"] == "tiktok"
 
 
+class _FakeTikTokResponse:
+    """Respons TikTok palsu: status_code + is_error + json() saja."""
+
+    def __init__(self, payload, status_code=200):
+        self._payload = payload
+        self.status_code = status_code
+        self.is_error = status_code >= 400
+
+    def json(self):
+        return self._payload
+
+
+def test_tiktok_token_exchange_uses_new_auth_endpoint(monkeypatch, caplog):
+    """Endpoint baru; code==0 sukses; secret tidak masuk log."""
+    import logging
+
+    import app.oauth_router as oauth
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            captured["timeout"] = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, *, params):
+            captured["url"] = url
+            captured["params"] = params
+            return _FakeTikTokResponse(
+                {
+                    "code": 0,
+                    "message": "success",
+                    "data": {
+                        "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+                        "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+                        "access_token_expire_in": 2592000,
+                        "shop_cipher": "cipher-1",
+                    },
+                }
+            )
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-app-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_IN_LOGS_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        result = oauth._exchange_tiktok_token("MUST_NOT_APPEAR_IN_LOGS_CODE", "state-xyz")
+
+    assert captured["url"] == "https://auth.tiktok-shops.com/api/v2/token/get"
+    assert captured["params"]["auth_code"] == "MUST_NOT_APPEAR_IN_LOGS_CODE"
+    assert captured["params"]["grant_type"] == "authorized_code"
+    assert result["access_token"] == "MUST_NOT_APPEAR_IN_LOGS_ACCESS"
+    for secret in (
+        "MUST_NOT_APPEAR_IN_LOGS_SECRET",
+        "MUST_NOT_APPEAR_IN_LOGS_CODE",
+        "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+        "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+    ):
+        assert secret not in caplog.text
+
+
+def test_tiktok_token_refresh_uses_new_auth_endpoint(monkeypatch, caplog):
+    """Refresh memakai .../api/v2/token/refresh, grant_type=refresh_token."""
+    import logging
+
+    import app.oauth_router as oauth
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, *, params):
+            captured["url"] = url
+            captured["params"] = params
+            return _FakeTikTokResponse(
+                {
+                    "code": 0,
+                    "message": "success",
+                    "data": {"access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS"},
+                }
+            )
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-app-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_IN_LOGS_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        result = oauth._refresh_tiktok_token("MUST_NOT_APPEAR_IN_LOGS_REFRESH_OLD")
+
+    assert captured["url"] == "https://auth.tiktok-shops.com/api/v2/token/refresh"
+    assert captured["params"]["grant_type"] == "refresh_token"
+    assert result["access_token"] == "MUST_NOT_APPEAR_IN_LOGS_ACCESS"
+    for secret in (
+        "MUST_NOT_APPEAR_IN_LOGS_SECRET",
+        "MUST_NOT_APPEAR_IN_LOGS_REFRESH_OLD",
+    ):
+        assert secret not in caplog.text
+
+
+def test_tiktok_token_exchange_errors_never_leak_secrets(monkeypatch, caplog):
+    """code!=0 -> 502; HTTP non-2xx -> status respons; httpx error -> 502 bersih."""
+    import logging
+
+    import app.oauth_router as oauth
+    import httpx
+    from fastapi import HTTPException
+
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-app-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_IN_LOGS_SECRET")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    secrets = (
+        "MUST_NOT_APPEAR_IN_LOGS_SECRET",
+        "MUST_NOT_APPEAR_IN_LOGS_CODE",
+        "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+        "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+        "tt-app-key-qa",
+    )
+    current = {}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, *, params):
+            if current["mode"] == "transport":
+                raise httpx.ConnectError(
+                    "failed https://auth.tiktok-shops.com/api/v2/token/get"
+                    "?app_secret=MUST_NOT_APPEAR_IN_LOGS_SECRET"
+                    "&auth_code=MUST_NOT_APPEAR_IN_LOGS_CODE"
+                )
+            return current["response"]
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+
+    current["mode"] = "json"
+    current["response"] = _FakeTikTokResponse(
+        {
+            "code": 36009004,
+            "message": (
+                "echo MUST_NOT_APPEAR_IN_LOGS_SECRET "
+                "MUST_NOT_APPEAR_IN_LOGS_CODE "
+                "MUST_NOT_APPEAR_IN_LOGS_ACCESS"
+            ),
+            "data": {
+                "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
+                "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+            },
+        },
+        status_code=200,
+    )
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(HTTPException) as exc_info:
+            oauth._exchange_tiktok_token("MUST_NOT_APPEAR_IN_LOGS_CODE", None)
+    assert exc_info.value.status_code == 502
+    assert "36009004" in str(exc_info.value.detail)
+    for secret in secrets:
+        assert secret not in str(exc_info.value.detail)
+
+    current["response"] = _FakeTikTokResponse(
+        {"code": 40001, "message": "invalid auth_code"}, status_code=401
+    )
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(HTTPException) as exc_info:
+            oauth._exchange_tiktok_token("MUST_NOT_APPEAR_IN_LOGS_CODE", None)
+    assert exc_info.value.status_code == 401
+    assert "40001" in str(exc_info.value.detail)
+    assert "invalid auth_code" in str(exc_info.value.detail)
+
+    current["mode"] = "transport"
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(HTTPException) as exc_info:
+            oauth._exchange_tiktok_token("MUST_NOT_APPEAR_IN_LOGS_CODE", None)
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.__cause__ is None
+    # __context__ selalu diisi interpreter saat raise di dalam except;
+    # yang wajib adalah tidak ditampilkan (suppress) dan tidak di cause.
+    assert exc_info.value.__suppress_context__ is True
+    for secret in secrets:
+        assert secret not in str(exc_info.value.detail)
+        assert secret not in caplog.text
+
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(HTTPException) as exc_info:
+            oauth._refresh_tiktok_token("MUST_NOT_APPEAR_IN_LOGS_REFRESH_OLD")
+    assert exc_info.value.status_code == 502
+    assert "MUST_NOT_APPEAR_IN_LOGS_REFRESH_OLD" not in str(exc_info.value.detail)
+    assert "MUST_NOT_APPEAR_IN_LOGS_REFRESH_OLD" not in caplog.text
+
+
 def test_oauth_without_credentials_returns_503_honestly(monkeypatch):
     monkeypatch.delenv("SHOPEE_PARTNER_ID", raising=False)
     monkeypatch.delenv("SHOPEE_PARTNER_KEY", raising=False)

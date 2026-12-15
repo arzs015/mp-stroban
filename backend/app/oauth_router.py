@@ -32,6 +32,9 @@ router = APIRouter(tags=["oauth"])
 SHOPEE_SANDBOX_BASE_URL = "https://openplatform.sandbox.test-stable.shopee.sg"
 SHOPEE_PRODUCTION_BASE_URL = "https://partner.shopeemobile.com"
 
+# Host otorisasi resmi TikTok Shop untuk pertukaran/refresh token.
+TIKTOK_AUTH_BASE_URL = "https://auth.tiktok-shops.com"
+
 
 def _shopee_env() -> str:
     """Kembalikan environment Shopee yang aman: sandbox secara default.
@@ -62,8 +65,43 @@ def _tiktok_cfg() -> Dict[str, Optional[str]]:
     return {
         "app_key": os.getenv("TIKTOK_APP_KEY"),
         "app_secret": os.getenv("TIKTOK_APP_SECRET"),
-        "base_url": os.getenv("TIKTOK_API_BASE_URL") or "https://open-api.tiktokglobalshop.com",
+        # Host otorisasi resmi TikTok Shop; override hanya untuk pengujian lokal.
+        "base_url": (os.getenv("TIKTOK_API_BASE_URL") or TIKTOK_AUTH_BASE_URL).rstrip("/"),
     }
+
+
+def _tiktok_transport_exception(detail: str) -> HTTPException:
+    """HTTPException 502 bersih tanpa rantai ke exception httpx mentah.
+
+    Dibangun di luar blok ``except``: bila dibuat lalu dilempar dari dalam
+    ``except``, interpreter mengisi ``__context__`` dengan exception httpx
+    yang string-nya dapat memuat URL query berisi app_secret/auth_code.
+    """
+    exc = HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=detail,
+    )
+    exc.__cause__ = None
+    exc.__context__ = None
+    exc.__suppress_context__ = True
+    return exc
+
+
+def _safe_tiktok_error_detail(data: Dict[str, Any], sensitive_values: list) -> str:
+    """Susun detail error TikTok dari JSON saja, dengan redaksi kredensial.
+
+    Nilai ``app_secret``, ``auth_code`` dan token TIDAK PERNAH diteruskan —
+    baik dari URL query pada exception httpx maupun dari field JSON upstream
+    yang kebetulan menggemakannya. Setiap bagian dibatasi 200 karakter.
+    """
+
+    def _part(value: Any) -> str:
+        text = "" if value is None else str(value)
+        for sensitive in sensitive_values:
+            text = text.replace(sensitive, "[REDACTED]")
+        return text[:200]
+
+    return f"{_part(data.get('code'))}: {_part(data.get('message') or data.get('error', ''))}"
 
 
 def _shopee_sign(partner_id: str, partner_key: str, waypoint: str, timestamp: int) -> str:
@@ -178,28 +216,154 @@ def _exchange_shopee_token(code: str, shop_id: int) -> Dict[str, Any]:
 
 
 def _exchange_tiktok_token(code: str, state: Optional[str]) -> Dict[str, Any]:
-    """Penukaran token TikTok Shop memakai grant_type=authorized_code (wajib)."""
+    """Penukaran token TikTok Shop memakai grant_type=authorized_code (wajib).
+
+    Endpoint: ``GET https://auth.tiktok-shops.com/api/v2/token/get``.
+    Respons TikTok dianggap sukses hanya bila ``code == 0``.
+
+    app_secret & auth_code berada di query string, sehingga exception httpx
+    mentah (HTTPStatusError/ConnectError/dll.) dapat membocorkan keduanya
+    lewat repr URL ke log. Karena itu semua jalur error di sini diubah
+    menjadi HTTPException bersih: status HTTP dan pesan error/message
+    diekstrak dari JSON TikTok saja, tanpa meneruskan exception mentah.
+    """
     cfg = _tiktok_cfg()
     if not cfg["app_key"] or not cfg["app_secret"]:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_APP_SECRET)",
         )
-    url = f"{cfg['base_url']}/v2/token/get"
+    url = f"{cfg['base_url']}/api/v2/token/get"
     params = {
         "app_key": cfg["app_key"],
         "app_secret": cfg["app_secret"],
         "auth_code": code,
         "grant_type": "authorized_code",
     }
-    with httpx.Client(timeout=15.0) as client:
-        resp = client.get(url, params=params)
-        resp.raise_for_status()
-        data = resp.json()
-    if int(data.get("code", 0)) != 0:
+
+    def _sensitive_values(data: Optional[Dict[str, Any]] = None) -> list:
+        inner = (data or {}).get("data") or {}
+        values = [
+            str(value)
+            for value in (
+                cfg.get("app_key"),
+                cfg.get("app_secret"),
+                code,
+                inner.get("access_token") if isinstance(inner, dict) else None,
+                inner.get("refresh_token") if isinstance(inner, dict) else None,
+                (data or {}).get("access_token"),
+                (data or {}).get("refresh_token"),
+            )
+            if value
+        ]
+        return values
+
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(url, params=params)
+    except httpx.HTTPError:
+        # Jangan log/teruskan repr exception: pesan httpx dapat memuat URL
+        # lengkap berisi app_secret & auth_code.
+        raise _tiktok_transport_exception("TikTok token exchange request failed") from None
+
+    def _resp_json() -> Dict[str, Any]:
+        try:
+            parsed = resp.json()
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    data = _resp_json()
+
+    if resp.is_error:
+        # Status HTTP non-2xx: detail HANYA dari JSON TikTok (code/message),
+        # teredaksi; status respons dipertahankan.
+        raise HTTPException(
+            status_code=resp.status_code,
+            detail=f"TikTok OAuth error: {_safe_tiktok_error_detail(data, _sensitive_values(data))}",
+        )
+
+    try:
+        code_value = int(data.get("code", 0))
+    except (TypeError, ValueError):
+        code_value = -1
+    if code_value != 0:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="TikTok token exchange failed",
+            detail=f"TikTok OAuth error: {_safe_tiktok_error_detail(data, _sensitive_values(data))}",
+        )
+    return data.get("data") or {}
+
+
+def _refresh_tiktok_token(refresh_token: str) -> Dict[str, Any]:
+    """Refresh token TikTok Shop: ``GET .../api/v2/token/refresh``.
+
+    ``grant_type=refresh_token``; sukses hanya bila ``code == 0``. Pola
+    penanganan error identik dengan pertukaran token: exception httpx
+    mentah tidak pernah diteruskan karena URL memuat app_secret &
+    refresh_token.
+    """
+    cfg = _tiktok_cfg()
+    if not cfg["app_key"] or not cfg["app_secret"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_APP_SECRET)",
+        )
+    url = f"{cfg['base_url']}/api/v2/token/refresh"
+    params = {
+        "app_key": cfg["app_key"],
+        "app_secret": cfg["app_secret"],
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }
+    sensitive_values = [
+        str(value)
+        for value in (cfg.get("app_key"), cfg.get("app_secret"), refresh_token)
+        if value
+    ]
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(url, params=params)
+    except httpx.HTTPError:
+        # Sama seperti exchange: 502 bersih tanpa rantai exception httpx.
+        raise _tiktok_transport_exception("TikTok token refresh request failed") from None
+
+    def _resp_json() -> Dict[str, Any]:
+        try:
+            parsed = resp.json()
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    data = _resp_json()
+    sensitive_values.extend(
+        str(value)
+        for value in (
+            data.get("access_token"),
+            data.get("refresh_token"),
+            (data.get("data") or {}).get("access_token")
+            if isinstance(data.get("data"), dict)
+            else None,
+            (data.get("data") or {}).get("refresh_token")
+            if isinstance(data.get("data"), dict)
+            else None,
+        )
+        if value
+    )
+
+    if resp.is_error:
+        raise HTTPException(
+            status_code=resp.status_code,
+            detail=f"TikTok OAuth error: {_safe_tiktok_error_detail(data, sensitive_values)}",
+        )
+    try:
+        code_value = int(data.get("code", 0))
+    except (TypeError, ValueError):
+        code_value = -1
+    if code_value != 0:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"TikTok OAuth error: {_safe_tiktok_error_detail(data, sensitive_values)}",
         )
     return data.get("data") or {}
 
