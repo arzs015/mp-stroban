@@ -370,6 +370,99 @@ def test_tiktok_sign_official_vector():
     assert expected == expected.lower() and len(expected) == 64
 
 
+def test_tiktok_shops_request_signed_params_equal_sent_params(monkeypatch, caplog):
+    """Inspeksi LANGSUNG httpx mock: yang di-sign = yang dikirim, apa adanya.
+
+    Mengunci kontrak anti-106001 pada fungsi pemanggil
+    ``_get_tiktok_shops``: kredensial dibaca dinamis ``os.getenv(...).strip()``
+    (env dengan spasi di sekitar nilai harus ter-strip sebelum terkirim),
+    satu ``ts``, params persis ``{"app_key", "timestamp", "sign"}`` tanpa key
+    tambahan, ``sign`` adalah ``_tiktok_sign`` atas dict yang sama dengan
+    ``body_bytes=b""`` (formula resmi, path relatif), dict terkirim adalah
+    objek yang sama dengan yang ditandatangani (``is``), URL & header persis,
+    dan kredensial dinamis: menimpa env lalu memanggil lagi memakai nilai baru.
+    """
+    import app.sync_router as sync_mod
+
+    calls = []
+
+    class FakeResp:
+        is_error = False
+        status_code = 200
+
+        def json(self):
+            return {"code": 0, "message": "ok",
+                    "data": {"shops": [{"cipher": "cipher-x", "name": "Toko X"}]}}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params, headers):
+            calls.append((url, params, dict(headers)))
+            return FakeResp()
+
+    signed_calls = []
+    original_sign = sync_mod._tiktok_sign
+
+    def capturing_sign(cfg, path, query_params, body_bytes=None):
+        signed_calls.append((dict(cfg), path, query_params, body_bytes))
+        return original_sign(cfg, path, query_params, body_bytes)
+
+    monkeypatch.setattr(sync_mod, "_tiktok_sign", capturing_sign)
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "  tt-key-live  ")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "  secret-live  ")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    with caplog.at_level(logging.INFO):
+        data = sync_mod._get_tiktok_shops("MUST_NOT_APPEAR_ACCESS")
+        # Dinamis: nilai env BARU dipakai pada panggilan berikutnya.
+        monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-live-2")
+        monkeypatch.setenv("TIKTOK_APP_SECRET", "secret-live-2")
+        sync_mod._get_tiktok_shops("MUST_NOT_APPEAR_ACCESS")
+
+    assert data == {"shops": [{"cipher": "cipher-x", "name": "Toko X"}]}, data
+    assert len(calls) == 2, calls
+    assert len(signed_calls) == 2, signed_calls
+    now = int(time.time())
+    for idx, (url, params, headers) in enumerate(calls):
+        app_key = ("tt-key-live" if idx == 0 else "tt-key-live-2")
+        app_secret = ("secret-live" if idx == 0 else "secret-live-2")
+        assert url == ("https://open-api.tiktokglobalshop.com"
+                       "/authorization/202309/shops"), url
+        assert headers == {"x-tts-access-token": "MUST_NOT_APPEAR_ACCESS",
+                           "content-type": "application/json"}, headers
+        # Dict yang ditandatangani adalah objek yang sama dengan yang dikirim.
+        signed_cfg, signed_path, signed_params, signed_body = signed_calls[idx]
+        assert signed_params is params
+        assert signed_path == "/authorization/202309/shops", signed_path
+        assert signed_body == b"", signed_body
+        assert signed_cfg["app_secret"] == app_secret, signed_cfg
+        # Query terkirim persis tiga key, tanpa key tambahan apa pun.
+        assert set(params) == {"app_key", "timestamp", "sign"}, params
+        assert params["app_key"] == app_key, params
+        assert isinstance(params["timestamp"], str), params
+        assert abs(now - int(params["timestamp"])) <= 5, params
+        cfg = {"app_key": app_key, "app_secret": app_secret}
+        expected = sync_mod._tiktok_sign(
+            cfg, "/authorization/202309/shops", params, body_bytes=b"")
+        assert params["sign"] == expected, params
+        assert params["sign"] == _expected_tiktok_sign(
+            app_secret, "/authorization/202309/shops", params), params
+
+    for secret in ("MUST_NOT_APPEAR_ACCESS", "secret-live", "secret-live-2",
+                   "tt-key-live", "tt-key-live-2", calls[0][1]["sign"],
+                   calls[1][1]["sign"]):
+        assert secret not in caplog.text
+
+
 def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
     sync_client, monkeypatch, caplog
 ):

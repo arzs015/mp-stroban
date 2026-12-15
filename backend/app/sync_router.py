@@ -411,21 +411,41 @@ def _tiktok_post(cfg, path, access_token, shop_cipher, payload):
 _TIKTOK_SHOPS_PATH = "/authorization/202309/shops"
 
 
-def _get_tiktok_shops(cfg, access_token):
+def _tiktok_credentials():
+    """(app_key, app_secret) TikTok dibaca DINAMIS dari env saat ini.
+
+    Setiap panggilan pemanggil TikTok menjalankan
+    ``os.getenv(...).strip()`` baru — tidak ada cache level modul yang dapat
+    membekukan kredensial sebelum ``load_dotenv`` selesai. Nilai kosong
+    kembali ``""`` sehingga pemanggil tetap gagal jujur ``503``.
+    """
+    return ((os.getenv("TIKTOK_APP_KEY") or "").strip(),
+            (os.getenv("TIKTOK_APP_SECRET") or "").strip())
+
+
+def _get_tiktok_shops(access_token):
     """GET daftar toko ter-otorisasi TikTok: ``GET /authorization/202309/shops``.
 
-    Header ``x-tts-access-token`` + ``content-type: application/json``;
-    query ``app_key``, ``timestamp``, ``sign`` (tanpa body, tanpa
-    shop_cipher). Mengembalikan ``data`` (berisi ``shops``) bila
-    ``code == 0``; HTTP error / ``code != 0`` -> 502 dengan detail hanya
-    path/http/code/message teredaksi. Access token, app_secret, dan sign
-    tidak pernah masuk log/respons.
+    Kontrak sign anti-106001: kredensial ``os.getenv(...).strip()`` dibaca
+    dinamis di fungsi ini; SATU ``ts`` dihitung sekali; objek ``params``
+    yang sama persis yang ditandatangani (``_tiktok_sign`` dengan
+    ``body_bytes=b""``) lalu ditambah ``sign`` dan dikirim apa adanya ke
+    ``httpx.get`` — tanpa salinan dict dan tanpa key/query tambahan.
+    Query terkirim persis ``{"app_key": app_key, "timestamp": str(ts),
+    "sign": sign}``; header ``x-tts-access-token`` +
+    ``content-type: application/json``. Mengembalikan ``data`` (berisi
+    ``shops``) bila ``code == 0``; HTTP error / ``code != 0`` -> 502 dengan
+    detail hanya path/http/code/message teredaksi. Access token,
+    app_secret, dan sign tidak pernah masuk log/respons.
     """
-    stamp = str(int(time.time()))
-    query = {"app_key": cfg["app_key"], "timestamp": stamp}
-    sign = _tiktok_sign(cfg, _TIKTOK_SHOPS_PATH, query)
-    params = dict(query)
-    params["sign"] = sign
+    app_key, app_secret = _tiktok_credentials()
+    if not app_key or not app_secret:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_APP_SECRET)")
+    cfg = {"app_key": app_key, "app_secret": app_secret, "base_url": ""}
+    ts = int(time.time())
+    params = {"app_key": app_key, "timestamp": str(ts)}
+    params["sign"] = _tiktok_sign(cfg, _TIKTOK_SHOPS_PATH, params, body_bytes=b"")
     headers = {"x-tts-access-token": access_token,
                "content-type": "application/json"}
     try:
@@ -438,7 +458,7 @@ def _get_tiktok_shops(cfg, access_token):
         raise _sync_failed("TikTok") from None
     return _tiktok_response_data(
         resp, _TIKTOK_SHOPS_PATH,
-        (access_token, sign, cfg.get("app_secret"), cfg.get("app_key")))
+        (access_token, params["sign"], app_secret, app_key))
 
 
 def _first_tiktok_shop(shops_data):
@@ -474,7 +494,8 @@ def _fetch_tiktok(store, access_token):
         # Auto-resolve: ambil cipher + nama toko pertama yang ter-otorisasi.
         # Nama toko TIDAK di-log (boleh memuat data toko); hanya cipher
         # yang disimpan ke store_name agar sync berikutnya langsung punya.
-        cipher, _shop_name = _first_tiktok_shop(_get_tiktok_shops(cfg, access_token))
+        # _get_tiktok_shops membaca kredensial dinamis sendiri dari env.
+        cipher, _shop_name = _first_tiktok_shop(_get_tiktok_shops(access_token))
         if not cipher:
             return {"products": [], "orders": [], "skipped": True}
         store.store_name = f"TikTok Shop {cipher}"[:255]

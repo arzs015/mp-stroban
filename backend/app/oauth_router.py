@@ -62,11 +62,21 @@ def _shopee_cfg() -> Dict[str, Optional[str]]:
 
 
 def _tiktok_cfg() -> Dict[str, Optional[str]]:
+    """Baca kredensial TikTok DINAMIS dari env setiap panggilan.
+
+    Tidak ada cache/variabel modul: setiap ``os.getenv`` di sini dijalankan
+    saat fungsi pemanggil (exchange/refresh/sync) meminta cfg, sudah melewati
+    ``load_dotenv(override=False)`` di ``main``/``database``/``utils``.
+    ``.strip()`` membuang spasi/quote tersembunyi dari nilai ``.env`` yang
+    dapat mengubah ``app_key`` terkirim sekaligus ``app_secret`` penanda
+    tangan (penyebab klasik error 106001). Nilai kosong kembali ``""``.
+    """
     return {
-        "app_key": os.getenv("TIKTOK_APP_KEY"),
-        "app_secret": os.getenv("TIKTOK_APP_SECRET"),
+        "app_key": (os.getenv("TIKTOK_APP_KEY") or "").strip(),
+        "app_secret": (os.getenv("TIKTOK_APP_SECRET") or "").strip(),
         # Host otorisasi resmi TikTok Shop; override hanya untuk pengujian lokal.
-        "base_url": (os.getenv("TIKTOK_API_BASE_URL") or TIKTOK_AUTH_BASE_URL).rstrip("/"),
+        "base_url": ((os.getenv("TIKTOK_API_BASE_URL") or "").strip()
+                     or TIKTOK_AUTH_BASE_URL).rstrip("/"),
     }
 
 
