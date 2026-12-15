@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from .database import get_db
 from .models import MarketplaceStore, Order, OrderItem, ProductSKU
-from .oauth_router import _shopee_cfg, _shopee_sign, _tiktok_cfg
+from .oauth_router import _shopee_cfg, _shopee_env, _shopee_sign, _tiktok_cfg
 from .utils import decrypt_token
 
 logger = logging.getLogger(__name__)
@@ -101,6 +101,27 @@ def _safe_shopee_text(value: Any, sensitive_values) -> str:
     return text[:200]
 
 
+def _is_sandbox_product_error_unknown(exc: HTTPException, waypoint: str) -> bool:
+    """True hanya bila kegagalan get_item_list adalah product.error_unknown sandbox.
+
+    Dipakai agar sandbox yang menolak daftar produk tidak membatalkan
+    seluruh sync: pesanan tetap ditarik dengan products_synced=0. Error
+    lain (sign/transport/HTTP) dan lingkungan production tetap 502 jujur.
+    Text detail sudah teredaksi oleh _shopee_get; pemeriksaan dilakukan
+    terhadap path + token error Shopee saja.
+    """
+    if _shopee_env() != "sandbox":
+        return False
+    detail = str(getattr(exc, "detail", "") or "")
+    return waypoint in detail and "product.error_unknown" in detail
+
+
+def _warn_sandbox_product_error_unknown(waypoint: str) -> None:
+    """Warning ringkas yang aman: path + error saja, tanpa token/sign/key."""
+    logger.warning("Shopee sync product listing skipped path=%s error=%r products_synced=0",
+                   waypoint, "product.error_unknown")
+
+
 def _extract_shop_id(store: MarketplaceStore) -> Optional[int]:
     tail = (store.store_name or "").rsplit(" ", 1)[-1].strip()
     try:
@@ -161,8 +182,20 @@ def _fetch_shopee(store, access_token):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
             detail="Shopee shop_id not available for this store; reconnect via OAuth callback first")
 
-    listing = _shopee_get(cfg, "/api/v2/product/get_item_list", access_token, shop_id,
-                          {"offset": 0, "page_size": _MAX_ITEMS})
+    item_list_path = "/api/v2/product/get_item_list"
+    try:
+        # Query param wajib endpoint ini: offset=0, page_size=50,
+        # item_status="NORMAL" sebagai string biasa (bukan list JSON).
+        listing = _shopee_get(cfg, item_list_path, access_token, shop_id,
+                              {"offset": 0, "page_size": 50, "item_status": "NORMAL"})
+    except HTTPException as exc:
+        # Sandbox kadang membalas product.error_unknown untuk daftar produk.
+        # Catat warning ringkas lalu lanjutkan ke penarikan pesanan dengan
+        # products_synced=0 alih-alih menghentikan seluruh sync dengan 502.
+        if not _is_sandbox_product_error_unknown(exc, item_list_path):
+            raise
+        _warn_sandbox_product_error_unknown(item_list_path)
+        listing = {}
     products = []
     for item in listing.get("item") or []:
         item_id = item.get("item_id")
