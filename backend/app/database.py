@@ -9,8 +9,8 @@ from sqlalchemy.orm import sessionmaker
 # Muat .env lokal SEBELUM DATABASE_URL dibaca. Tanpa ini modul database
 # selalu jatuh ke default PostgreSQL meskipun .env lokal sudah mengarah
 # ke SQLite (mis. sqlite:///./stroban_dev.db untuk pengembangan lokal).
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
+load_dotenv(override=False)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/mp_stroban")
 

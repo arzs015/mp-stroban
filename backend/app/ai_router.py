@@ -1,7 +1,7 @@
 ﻿import os, time, logging
 from typing import Optional, Dict, Any
 from dotenv import load_dotenv
-load_dotenv()
+load_dotenv(override=False)
 logger = logging.getLogger("ai_router")
 class AIRouter:
     def __init__(self):
