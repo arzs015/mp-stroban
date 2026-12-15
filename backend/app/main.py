@@ -113,6 +113,7 @@ from .oauth_router import router as oauth_router  # noqa: E402
 from .reads_router import router as reads_router  # noqa: E402
 from .sync_router import router as sync_router  # noqa: E402
 from .webhooks_router import router as webhooks_router  # noqa: E402
+from .mcp.router import router as mcp_router  # noqa: E402
 
 app.include_router(oauth_router)
 app.include_router(webhooks_router)
@@ -120,3 +121,4 @@ app.include_router(approvals_router)
 app.include_router(reads_router)
 app.include_router(sync_router)
 app.include_router(assistant_router)
+app.include_router(mcp_router)

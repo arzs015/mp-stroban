@@ -8,6 +8,22 @@ from .database import Base
 PGUUID = String(36)
 
 
+class WorkspaceToken(Base):
+    """Hash SHA-256 bearer token per workspace untuk MCP (S5-01).
+
+    Token mentah TIDAK PERNAH disimpan; hanya digest hex yang dicocokkan
+    dengan header Authorization saat verifikasi. Pemilik token mentah adalah
+    pengguna workspace (diberikan sekali saat provisioning di luar repo ini).
+    """
+
+    __tablename__ = "workspace_tokens"
+    id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id = Column(PGUUID, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    token_hash = Column(String(64), unique=True, nullable=False)
+    name = Column(String(255), nullable=False, default="Default Workspace Token")
+    created_at = Column(DateTime(timezone=True), server_default=func.current_timestamp())
+
+
 class Workspace(Base):
     __tablename__ = "workspaces"
     id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()))

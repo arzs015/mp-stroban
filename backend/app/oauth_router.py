@@ -200,6 +200,86 @@ def _audit(db: Session, action: str, payload: Dict[str, Any], status_code: int) 
 
 
 # --- pertukaran token (bisa dimonkeypatch di tes; tanpa kredensial -> 503) --
+def _shopee_expires_at(token_data: Dict[str, Any]) -> datetime:
+    """Hitung kedaluwarsa access token Shopee dari ``expire_in`` (detik dari sekarang).
+
+    Shopee mengembalikan ``expire_in`` sebagai durasi detik (mis. 14400 = 4 jam).
+    Nilai kosong/invalid/tidak positif memakai default 14400 detik, sama seperti
+    callback OAuth. Mengikuti pola ``_tiktok_expires_at`` untuk TikTok.
+    """
+    raw = (token_data or {}).get("expire_in")
+    try:
+        seconds = int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds <= 0:
+        seconds = 14400
+    return datetime.now(timezone.utc) + timedelta(seconds=seconds)
+
+
+def _refresh_shopee_token(refresh_token: str) -> Dict[str, Any]:
+    """Refresh token Shopee Partner API v2: POST /api/v2/auth/access_token/get.
+
+    Host dipilih dari SHOPEE_ENV (sandbox/production) via _shopee_cfg; sign
+    mengikuti rumus publik partner_id+waypoint+timestamp. Body memuat
+    refresh_token + partner_id. Exception httpx mentah tidak diteruskan ke
+    log/respons (URL memuat sign). Error upstream diredaksi dari partner_key,
+    refresh token lama, dan token baru sebelum menjadi detail 400.
+    """
+    cfg = _shopee_cfg()
+    if not cfg["partner_id"] or not cfg["partner_key"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
+        )
+    waypoint = "/api/v2/auth/access_token/get"
+    timestamp = int(time.time())
+    sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
+    url = f"{cfg['base_url']}{waypoint}"
+    params = {"partner_id": cfg["partner_id"], "timestamp": timestamp, "sign": sign}
+    body = {"refresh_token": refresh_token, "partner_id": int(cfg["partner_id"])}
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.post(url, params=params, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPError:
+        raise _tiktok_transport_exception("Shopee token refresh request failed") from None
+
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Shopee OAuth refresh error: invalid response",
+        )
+    err = data.get("error")
+    if err not in (None, "", 0, "0"):
+        sensitive_values = [
+            str(value)
+            for value in (
+                cfg.get("partner_key"),
+                refresh_token,
+                data.get("access_token"),
+                data.get("refresh_token"),
+            )
+            if value
+        ]
+
+        def _safe_part(value: Any) -> str:
+            text = "" if value is None else str(value)
+            for sensitive in sensitive_values:
+                text = text.replace(sensitive, "[REDACTED]")
+            return text[:200]
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Shopee OAuth refresh error: {_safe_part(err)} "
+                f"({_safe_part(data.get('message', ''))})"
+            ),
+        )
+    return data
+
+
 def _exchange_shopee_token(code: str, shop_id: int) -> Dict[str, Any]:
     cfg = _shopee_cfg()
     if not cfg["partner_id"] or not cfg["partner_key"]:

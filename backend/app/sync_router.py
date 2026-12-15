@@ -25,8 +25,17 @@ from sqlalchemy.orm import Session
 
 from .database import get_db
 from .models import MarketplaceStore, Order, OrderItem, ProductSKU
-from .oauth_router import _shopee_cfg, _shopee_env, _shopee_sign, _tiktok_cfg
-from .utils import decrypt_token
+from .oauth_router import (
+    _refresh_shopee_token,
+    _refresh_tiktok_token,
+    _shopee_cfg,
+    _shopee_env,
+    _shopee_expires_at,
+    _shopee_sign,
+    _tiktok_cfg,
+    _tiktok_expires_at,
+)
+from .utils import decrypt_token, encrypt_token
 
 logger = logging.getLogger(__name__)
 
@@ -661,6 +670,53 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
     except Exception:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="stored token cannot be decrypted; reconnect via OAuth") from None
+
+    # Auto-refresh token OAuth bila sudah lewat atau kurang dari 10 menit lagi kedaluwarsa
+    now_utc = datetime.now(timezone.utc)
+    if store.token_expires_at.tzinfo is None:
+        exp_aware = store.token_expires_at.replace(tzinfo=timezone.utc)
+    else:
+        exp_aware = store.token_expires_at
+    if exp_aware <= now_utc + timedelta(minutes=10):
+        try:
+            refresh_plain = decrypt_token(store.encrypted_refresh_token)
+        except Exception:
+            refresh_plain = ""
+        if not refresh_plain:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="token expired and refresh token unavailable; reconnect via OAuth",
+            )
+        try:
+            if platform == "shopee":
+                rdata = _refresh_shopee_token(refresh_plain)
+                new_acc = rdata.get("access_token") or ""
+                new_ref = rdata.get("refresh_token") or refresh_plain
+                new_expires = _shopee_expires_at(rdata)
+            else:
+                rdata = _refresh_tiktok_token(refresh_plain)
+                new_acc = rdata.get("access_token") or ""
+                new_ref = rdata.get("refresh_token") or refresh_plain
+                new_expires = _tiktok_expires_at(rdata)
+            if not new_acc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="refresh failed to obtain access token",
+                )
+            store.encrypted_access_token = encrypt_token(new_acc)
+            store.encrypted_refresh_token = encrypt_token(new_ref)
+            store.token_expires_at = new_expires
+            db.commit()
+            access_token = new_acc
+        except HTTPException:
+            db.rollback()
+            raise
+        except Exception:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="token refresh failed; reconnect via OAuth",
+            ) from None
 
     fetched = (_fetch_shopee(store, access_token) if platform == "shopee"
                else _fetch_tiktok(store, access_token))

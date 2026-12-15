@@ -95,11 +95,10 @@ def test_ai_router_source_reads_keys_from_env_only():
 
 def test_no_unaudited_auth_surface_in_current_routes():
     """
-    Gap Sprint 3: server MCP & bearer token per workspace BELUM diimplementasikan.
-    Tes ini memastikan tidak ada route saat ini yang diam-diam membaca header
-    atau memakai Security. Begitu Agent 2 mengimplementasikan MCP bearer auth,
-    tes ini HARUS diganti dengan uji isolasi bearer token per workspace
-    (workspace_A tidak boleh memakai token workspace_B) yang sebenarnya.
+    S5-01: MCP server & bearer token per workspace kini diimplementasikan.
+    Tes ini memvalidasi bahwa semua route MCP wajib dilindungi dependensi
+    Bearer workspace, dan tidak ada route lain yang diam-diam membaca Header/
+    memakai Security tanpa audit isolasi auth QA.
     """
     from app.main import app
 
@@ -109,6 +108,16 @@ def test_no_unaudited_auth_surface_in_current_routes():
         if not route.path.startswith(("/api/", "/health")):
             continue
         sig = inspect.signature(route.endpoint)
+        if route.path.startswith("/api/v1/mcp/"):
+            has_auth = any(
+                "Header" in str(param.annotation)
+                or "verify_workspace_bearer" in str(param.default)
+                for param in sig.parameters.values()
+            )
+            assert has_auth, (
+                f"Route MCP {route.path} tidak dilindungi dependensi Bearer workspace"
+            )
+            continue
         for param in sig.parameters.values():
             annotation = str(param.annotation)
             assert "Header" not in annotation, (
