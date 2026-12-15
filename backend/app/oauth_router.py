@@ -104,6 +104,29 @@ def _safe_tiktok_error_detail(data: Dict[str, Any], sensitive_values: list) -> s
     return f"{_part(data.get('code'))}: {_part(data.get('message') or data.get('error', ''))}"
 
 
+def _tiktok_expires_at(token_data: Dict[str, Any]) -> datetime:
+    """Hitung waktu kedaluwarsa access token TikTok secara akurat.
+
+    TikTok mengembalikan ``access_token_expire_in`` sebagai Unix timestamp
+    absolut dalam detik (mis. ``1750000000``). Nilai di atas
+    ``1_000_000_000`` karena itu diperlakukan sebagai timestamp absolut via
+    ``datetime.fromtimestamp(val, tz=timezone.utc)`` — bukan durasi sejak
+    sekarang, yang akan menghasilkan tahun 2083. Nilai kecil diperlakukan
+    sebagai durasi detik sejak sekarang; nilai kosong/invalid memakai
+    default durasi 2592000 detik (30 hari).
+    """
+    raw = (token_data or {}).get("access_token_expire_in")
+    try:
+        val = int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        val = 0
+    if val > 1_000_000_000:
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    if val <= 0:
+        val = 2592000
+    return datetime.now(timezone.utc) + timedelta(seconds=val)
+
+
 def _shopee_sign(partner_id: str, partner_key: str, waypoint: str, timestamp: int) -> str:
     """Shopee Partner API: HMAC-SHA256(partner_key, partner_id + waypoint + timestamp)."""
     base = f"{partner_id}{waypoint}{timestamp}".encode()
@@ -423,8 +446,7 @@ def tiktok_oauth_callback(
     token_data = _exchange_tiktok_token(code, state)
     access_token = token_data.get("access_token") or ""
     refresh_token = token_data.get("refresh_token") or ""
-    expire_in = int(token_data.get("access_token_expire_in") or 2592000)
-    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_in)
+    expires_at = _tiktok_expires_at(token_data)
     shop_cipher = str(token_data.get("shop_cipher") or "")
     store_name = f"TikTok Shop {shop_cipher}" if shop_cipher else "TikTok Shop"
 

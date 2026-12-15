@@ -25,6 +25,7 @@ class MarketplaceStore(Base):
     encrypted_access_token = Column(Text, nullable=False)
     encrypted_refresh_token = Column(Text, nullable=False)
     token_expires_at = Column(DateTime(timezone=True), nullable=False)
+    last_sync_at = Column(DateTime(timezone=True), nullable=True, default=None)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.current_timestamp())
     updated_at = Column(DateTime(timezone=True), server_default=func.current_timestamp(), onupdate=func.current_timestamp())

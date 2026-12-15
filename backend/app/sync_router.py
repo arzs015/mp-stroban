@@ -1,0 +1,385 @@
+"""Sinkronisasi baca-saja (read-only) toko Shopee & TikTok Shop.
+
+Endpoint: POST /api/v1/stores/{store_id}/sync
+
+Keamanan: token didekripsi hanya di memori (tidak di-log/respons);
+app_secret/partner_key/signature tidak pernah di-log; exception httpx
+mentah tidak diteruskan; hanya operasi baca marketplace; upsert
+idempoten per (store_id, sku_code) & (store_id, order_sn); uang
+selalu Decimal; COGS SKU lama tidak ditimpa sync.
+"""
+import hashlib
+import hmac
+import logging
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session
+
+from .database import get_db
+from .models import MarketplaceStore, Order, OrderItem, ProductSKU
+from .oauth_router import _shopee_cfg, _shopee_sign, _tiktok_cfg
+from .utils import decrypt_token
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["sync"])
+
+_MAX_ITEMS = 100
+_MAX_ORDERS = 100
+_ORDER_LOOKBACK_DAYS = 30
+
+
+def _decimal(value: Any) -> Decimal:
+    """Konversi aman ke Decimal; tak valid -> 0.00. Tidak pernah float."""
+    if value is None:
+        return Decimal("0.00")
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return Decimal("0.00")
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _str(value: Any, limit: int = 255) -> str:
+    return ("" if value is None else str(value))[:limit]
+
+
+def _sync_failed(platform: str) -> HTTPException:
+    """502 bersih tanpa rantai exception httpx (aman dari kebocoran URL/signature)."""
+    exc = HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail=f"{platform} sync request failed",
+    )
+    exc.__cause__ = None
+    exc.__context__ = None
+    exc.__suppress_context__ = True
+    return exc
+
+
+def _resp_json(resp: Any) -> Dict[str, Any]:
+    try:
+        parsed = resp.json()
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _extract_shop_id(store: MarketplaceStore) -> Optional[int]:
+    tail = (store.store_name or "").rsplit(" ", 1)[-1].strip()
+    try:
+        return int(tail)
+    except ValueError:
+        return None
+
+
+def _extract_shop_cipher(store: MarketplaceStore) -> str:
+    name = store.store_name or ""
+    prefix = "TikTok Shop "
+    return name[len(prefix):].strip() if name.startswith(prefix) else ""
+
+# --- Shopee (Partner API v2, read-only) ---------------------------------------
+def _shopee_get(cfg, waypoint, access_token, shop_id, extra_params=None):
+    """GET Shopee ter-sign. URL memuat access_token & sign: jangan di-log."""
+    timestamp = int(time.time())
+    sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
+    params = {"partner_id": cfg["partner_id"], "timestamp": timestamp,
+              "access_token": access_token, "shop_id": shop_id, "sign": sign}
+    if extra_params:
+        params.update(extra_params)
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.get(f"{cfg['base_url']}{waypoint}", params=params)
+    except httpx.HTTPError:
+        raise _sync_failed("Shopee") from None
+    if getattr(resp, "is_error", False):
+        raise _sync_failed("Shopee")
+    data = _resp_json(resp)
+    if data.get("error") not in (None, "", 0, "0"):
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="Shopee sync request rejected by marketplace")
+    return data.get("response") or {}
+
+
+def _fetch_shopee(store, access_token):
+    """Tarik produk/SKU + pesanan terbaru Shopee (read-only, sandbox-aware)."""
+    cfg = _shopee_cfg()
+    if not cfg["partner_id"] or not cfg["partner_key"]:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)")
+    shop_id = _extract_shop_id(store)
+    if shop_id is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+            detail="Shopee shop_id not available for this store; reconnect via OAuth callback first")
+
+    listing = _shopee_get(cfg, "/api/v2/product/get_item_list", access_token, shop_id,
+                          {"offset": 0, "page_size": _MAX_ITEMS})
+    products = []
+    for item in listing.get("item") or []:
+        item_id = item.get("item_id")
+        if item_id is None:
+            continue
+        detail = _shopee_get(cfg, "/api/v2/product/get_item_base_info", access_token,
+                             shop_id, {"item_id": item_id})
+        info = (detail.get("item_info") or [{}])[0] if detail else {}
+        base_name = _str(info.get("item_name") or item.get("item_name") or "Shopee item")
+        base_price = _decimal(info.get("original_price"))
+        models = (detail.get("item_model") or []) if detail else []
+        if models:
+            for model in models:
+                stock = sum(_int(e.get("current_stock")) for e in (model.get("stock_info") or []))
+                products.append({
+                    "sku_code": _str(model.get("model_sku") or f"{item_id}-{model.get('model_id')}"),
+                    "product_name": _str(f"{base_name} ({model.get('model_name', '')})") or base_name,
+                    "price": _decimal(model.get("original_price") or base_price),
+                    "stock": stock})
+        else:
+            stock = sum(_int(e.get("current_stock")) for e in (info.get("stock_info") or []))
+            products.append({"sku_code": _str(info.get("item_sku") or str(item_id)),
+                             "product_name": base_name, "price": base_price, "stock": stock})
+
+    now_ts = int(time.time())
+    order_list = _shopee_get(cfg, "/api/v2/order/get_order_list", access_token, shop_id,
+        {"time_range_type": "update_time", "time_from": now_ts - _ORDER_LOOKBACK_DAYS * 86400,
+         "time_to": now_ts, "page_size": _MAX_ORDERS, "offset": 0})
+    orders = []
+    for entry in (order_list.get("order_list") or [])[:_MAX_ORDERS]:
+        sn = entry.get("order_sn")
+        if not sn:
+            continue
+        detail = _shopee_get(cfg, "/api/v2/order/get_order_detail", access_token, shop_id,
+            {"order_sn": sn, "response_optional_fields": "item_list,buyer_username"})
+        info = (detail.get("order_info") or [{}])[0] if detail else {}
+        items = [{"sku_code": _str(it.get("item_sku") or it.get("model_sku") or it.get("item_id") or ""),
+                  "quantity": _int(it.get("model_quantity_purchased") or it.get("quantity") or 1),
+                  "unit_price": _decimal(it.get("model_discounted_price") or it.get("model_original_price"))}
+                 for it in (info.get("item_list") or [])]
+        ts = _int(info.get("create_time"))
+        orders.append({"order_sn": _str(info.get("order_sn") or sn, 100),
+            "buyer_username": _str(info.get("buyer_username"), 100) or None,
+            "order_status": _str(info.get("order_status") or "UNKNOWN", 50),
+            "total_amount": _decimal(info.get("total_amount")),
+            "shipping_fee": _decimal(info.get("seller_shipping_fee") or info.get("actual_shipping_fee")),
+            "occurred_at": datetime.fromtimestamp(ts, tz=timezone.utc) if ts > 0 else datetime.now(timezone.utc),
+            "items": items})
+    return {"products": products, "orders": orders}
+
+# --- TikTok Shop (Partner API v2, read-only) ----------------------------------
+def _tiktok_sign(cfg, path, query_params, body_bytes):
+    """Sign TikTok v2: HMAC_SHA256(app_secret, path+sorted_query+body)."""
+    query = "".join(f"{k}{query_params[k]}" for k in sorted(query_params) if k != "sign")
+    base = f"{path}{query}{body_bytes.decode('utf-8', 'replace')}"
+    return hmac.new(cfg["app_secret"].encode(), base.encode(), hashlib.sha256).hexdigest()
+
+
+def _tiktok_post(cfg, path, access_token, shop_cipher, body):
+    """POST search TikTok ter-sign. Header/URL berisi token & sign: tak di-log."""
+    import json as _json
+
+    body_bytes = _json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode()
+    stamp = str(int(time.time()))
+    query = {"app_key": cfg["app_key"], "timestamp": stamp}
+    signer_params = dict(query)
+    signer_params["shop_cipher"] = shop_cipher
+    sign = _tiktok_sign(cfg, path, signer_params, body_bytes)
+    params = dict(query)
+    params["sign"] = sign
+    headers = {"Content-Type": "application/json", "x-tts-access-token": access_token,
+               "x-tts-shop-cipher": shop_cipher}
+    try:
+        with httpx.Client(timeout=20.0) as client:
+            resp = client.post(f"{cfg['base_url']}{path}", params=params, headers=headers,
+                               content=body_bytes)
+    except httpx.HTTPError:
+        raise _sync_failed("TikTok") from None
+    if getattr(resp, "is_error", False):
+        raise _sync_failed("TikTok")
+    data = _resp_json(resp)
+    try:
+        code_value = int(data.get("code", 0))
+    except (TypeError, ValueError):
+        code_value = -1
+    if code_value != 0:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY,
+                            detail="TikTok sync request rejected by marketplace")
+    return data.get("data") or {}
+
+
+def _fetch_tiktok(store, access_token):
+    """Tarik produk/SKU + pesanan terbaru TikTok (read-only)."""
+    cfg = _tiktok_cfg()
+    if not cfg["app_key"] or not cfg["app_secret"]:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_APP_SECRET)")
+    cipher = _extract_shop_cipher(store)
+    if not cipher:
+        # Jujur: tanpa shop_cipher hasil OAuth, tidak ada toko yang bisa dituju.
+        return {"products": [], "orders": [], "skipped": True}
+
+    pdata = _tiktok_post(cfg, "/product/202309/products/search", access_token, cipher,
+                         {"page_size": _MAX_ITEMS})
+    products = []
+    for prod in pdata.get("products") or []:
+        base_name = _str(prod.get("title") or "TikTok product")
+        base_price = _decimal(((prod.get("price") or {}).get("sale_price")))
+        skus = prod.get("skus") or []
+        if skus:
+            for sku in skus:
+                price = _decimal(((sku.get("price") or {}).get("sale_price")) or base_price)
+                stock = sum(_int(e.get("available_stock")) for e in (sku.get("stock_infos") or []))
+                products.append({"sku_code": _str(sku.get("seller_sku") or sku.get("id") or ""),
+                                 "product_name": _str(f"{base_name} ({sku.get('seller_sku', '')})") or base_name,
+                                 "price": price, "stock": stock})
+        else:
+            products.append({"sku_code": _str(prod.get("id") or ""),
+                             "product_name": base_name, "price": base_price,
+                             "stock": sum(_int(e.get("available_stock")) for e in (prod.get("stock_infos") or []))})
+
+    now_ts = int(time.time())
+    odata = _tiktok_post(cfg, "/order/202309/orders/search", access_token, cipher,
+                         {"page_size": _MAX_ORDERS,
+                          "create_time_ge": now_ts - _ORDER_LOOKBACK_DAYS * 86400,
+                          "create_time_lt": now_ts})
+    orders = []
+    for order in odata.get("orders") or []:
+        items = []
+        for it in order.get("line_items") or []:
+            sale_price = it.get("sale_price")
+            unit_price = sale_price.get("value") if isinstance(sale_price, dict) else sale_price
+            items.append({"sku_code": _str(it.get("seller_sku") or it.get("sku_id") or ""),
+                          "quantity": _int(it.get("quantity") or 1),
+                          "unit_price": _decimal(unit_price)})
+        total = _decimal(((order.get("payment") or {}).get("total_amount") or {}).get("value"))
+        shipping = _decimal(((order.get("payment") or {}).get("shipping_fee_seller") or {}).get("value"))
+        ts = _int(order.get("create_time"))
+        orders.append({"order_sn": _str(order.get("id") or "", 100),
+            "buyer_username": None,
+            "order_status": _str(order.get("status") or "UNKNOWN", 50),
+            "total_amount": total, "shipping_fee": shipping,
+            "occurred_at": datetime.fromtimestamp(ts, tz=timezone.utc) if ts > 0 else datetime.now(timezone.utc),
+            "items": items})
+    return {"products": products, "orders": orders, "skipped": False}
+
+
+
+
+# --- penyimpanan idempoten + endpoint -----------------------------------------
+def _persist_sync(db, store, fetched):
+    """Upsert SKU per (store_id, sku_code) & order per (store_id, order_sn).
+
+    COGS SKU lama tidak pernah ditimpa. OrderItem dibangun ulang hanya untuk
+    order baru; order yang sudah ada diperbarui status/totalnya (tetap 1 baris).
+    """
+    sku_count = 0
+    sku_by_code: Dict[str, ProductSKU] = {}
+    for p in fetched.get("products") or []:
+        code = _str(p.get("sku_code"), 100)
+        if not code:
+            continue
+        row = db.query(ProductSKU).filter(ProductSKU.store_id == store.id,
+                                          ProductSKU.sku_code == code).first()
+        if row is None:
+            row = ProductSKU(store_id=store.id, sku_code=code,
+                             product_name=_str(p.get("product_name")),
+                             cogs=Decimal("0.00"),
+                             current_price=_decimal(p.get("price")),
+                             current_stock=_int(p.get("stock")))
+            db.add(row)
+            db.flush()
+        else:
+            row.product_name = _str(p.get("product_name")) or row.product_name
+            row.current_price = _decimal(p.get("price"))
+            row.current_stock = _int(p.get("stock"))
+        sku_by_code[code] = row
+        sku_count += 1
+
+    order_count = 0
+    for o in fetched.get("orders") or []:
+        sn = _str(o.get("order_sn"), 100)
+        if not sn:
+            continue
+        row = db.query(Order).filter(Order.store_id == store.id, Order.order_sn == sn).first()
+        is_new = row is None
+        if is_new:
+            row = Order(store_id=store.id, order_sn=sn,
+                        buyer_username=o.get("buyer_username"),
+                        order_status=_str(o.get("order_status"), 50),
+                        total_amount=_decimal(o.get("total_amount")),
+                        shipping_fee=_decimal(o.get("shipping_fee")),
+                        currency="IDR", timezone="Asia/Jakarta",
+                        occurred_at=o.get("occurred_at") or datetime.now(timezone.utc))
+            db.add(row)
+            db.flush()
+        else:
+            row.order_status = _str(o.get("order_status"), 50)
+            row.total_amount = _decimal(o.get("total_amount"))
+            row.shipping_fee = _decimal(o.get("shipping_fee"))
+            if o.get("buyer_username"):
+                row.buyer_username = o["buyer_username"]
+        if is_new:
+            for it in o.get("items") or []:
+                sku = sku_by_code.get(_str(it.get("sku_code"), 100))
+                if sku is None:
+                    sku = db.query(ProductSKU).filter(ProductSKU.store_id == store.id,
+                        ProductSKU.sku_code == _str(it.get("sku_code"), 100)).first()
+                db.add(OrderItem(order_id=row.id,
+                                 sku_id=sku.id if sku else None,
+                                 quantity=max(_int(it.get("quantity")), 1),
+                                 unit_price=_decimal(it.get("unit_price"))))
+        order_count += 1
+    return sku_count, order_count
+
+
+@router.post("/api/v1/stores/{store_id}/sync")
+def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
+               db: Session = Depends(get_db)):
+    """Sync baca-saja satu toko: tarik produk/order, simpan lokal, update last_sync_at.
+
+    Token didekripsi hanya di memori; respons hanya berisi hitungan & status.
+    """
+    store = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id).first()
+    if store is None or (workspace_id and store.workspace_id != workspace_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="store not found")
+    if not store.is_active:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="store is not active; reconnect via OAuth first")
+    platform = (store.platform or "").lower()
+    if platform not in ("shopee", "tiktok"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="unsupported platform for sync")
+
+    try:
+        access_token = decrypt_token(store.encrypted_access_token)  # hanya di memori
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="stored token cannot be decrypted; reconnect via OAuth") from None
+
+    fetched = (_fetch_shopee(store, access_token) if platform == "shopee"
+               else _fetch_tiktok(store, access_token))
+    access_token = ""  # lepas referensi plaintext secepat mungkin
+
+    sku_count, order_count = _persist_sync(db, store, fetched)
+    synced_at = datetime.now(timezone.utc)
+    store.last_sync_at = synced_at
+    db.commit()
+
+    logger.info("store sync done platform=%s store_id=%s skus=%s orders=%s skipped=%s",
+                platform, store.id, sku_count, order_count, bool(fetched.get("skipped")))
+    return {"success": True, "platform": platform, "store_id": store.id,
+            "workspace_id": store.workspace_id,
+            "products_synced": sku_count, "orders_synced": order_count,
+            "skipped": bool(fetched.get("skipped")),
+            "last_sync_at": synced_at.isoformat()}
+
+

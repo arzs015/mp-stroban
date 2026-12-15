@@ -59,8 +59,8 @@ def list_store_connections(
             "is_connected": bool(s.is_active),
             "tokenExpiresAt": s.token_expires_at.isoformat() if s.token_expires_at else "",
             "token_expires_at": s.token_expires_at.isoformat() if s.token_expires_at else "",
-            "lastSyncAt": "",
-            "last_sync_at": "",
+            "lastSyncAt": s.last_sync_at.isoformat() if getattr(s, "last_sync_at", None) else "",
+            "last_sync_at": s.last_sync_at.isoformat() if getattr(s, "last_sync_at", None) else "",
             "workspace_id": s.workspace_id,
         }
         for s in stores
