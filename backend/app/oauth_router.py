@@ -1,0 +1,247 @@
+"""OAuth callback Shopee & TikTok Shop (Sprint 4).
+
+Keamanan wajib (00-shared-marketplace-core):
+- Hanya alur OAuth resmi Partner API; TIDAK PERNAH menerima/menyimpan password penjual.
+- Access/refresh token hanya disimpan setelah dienkripsi Fernet (TOKEN_ENCRYPTION_KEY /
+  ENCRYPTION_KEY) via app.utils.encrypt_token.
+- Semua kredensial partner dibaca dari environment variable; tidak pernah di-log.
+- Bila kredensial sandbox/produksi belum terisi, endpoint membalas 503 jujur
+  (tidak mengarang token). Tes memonkeypatch fungsi _exchange_* (mock, tanpa API asli).
+"""
+import hashlib
+import hmac
+import logging
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session
+
+from .database import get_db
+from .models import AuditLog, MarketplaceStore, Workspace
+from .utils import encrypt_token
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["oauth"])
+
+
+def _shopee_cfg() -> Dict[str, Optional[str]]:
+    return {
+        "partner_id": os.getenv("SHOPEE_PARTNER_ID"),
+        "partner_key": os.getenv("SHOPEE_PARTNER_KEY"),
+        "base_url": os.getenv("SHOPEE_API_BASE_URL") or "https://partner.shopeemobile.com",
+    }
+
+
+def _tiktok_cfg() -> Dict[str, Optional[str]]:
+    return {
+        "app_key": os.getenv("TIKTOK_APP_KEY"),
+        "app_secret": os.getenv("TIKTOK_APP_SECRET"),
+        "base_url": os.getenv("TIKTOK_API_BASE_URL") or "https://open-api.tiktokglobalshop.com",
+    }
+
+
+def _shopee_sign(partner_id: str, partner_key: str, waypoint: str, timestamp: int) -> str:
+    """Shopee Partner API: HMAC-SHA256(partner_key, partner_id + waypoint + timestamp)."""
+    base = f"{partner_id}{waypoint}{timestamp}".encode()
+    return hmac.new(partner_key.encode(), base, hashlib.sha256).hexdigest()
+
+
+def _store_oauth_tokens(
+    db: Session,
+    *,
+    workspace_id: Optional[str],
+    platform: str,
+    store_name: str,
+    access_token: str,
+    refresh_token: str,
+    expires_at: datetime,
+) -> MarketplaceStore:
+    """Simpan token TERENKRIPSI; update baris lama bila ditemukan, selain itu buat baru.
+
+    Pencocokan update: (workspace_id bila diberikan, platform, store_name).
+    Skema tidak memiliki kolom password — password penjual memang tidak disimpan.
+    """
+    query = db.query(MarketplaceStore).filter(
+        MarketplaceStore.platform == platform,
+        MarketplaceStore.store_name == store_name,
+    )
+    if workspace_id:
+        query = query.filter(MarketplaceStore.workspace_id == workspace_id)
+    store = query.first()
+
+    if store is None:
+        if not workspace_id:
+            ws = db.query(Workspace).first()
+            if ws is None:
+                ws = Workspace(name="Default Workspace (OAuth callback)")
+                db.add(ws)
+                db.flush()
+            workspace_id = ws.id
+        store = MarketplaceStore(
+            workspace_id=workspace_id,
+            platform=platform,
+            store_name=store_name,
+            encrypted_access_token=encrypt_token(access_token),
+            encrypted_refresh_token=encrypt_token(refresh_token or ""),
+            token_expires_at=expires_at,
+            is_active=True,
+        )
+        db.add(store)
+    else:
+        store.encrypted_access_token = encrypt_token(access_token)
+        store.encrypted_refresh_token = encrypt_token(refresh_token or "")
+        store.token_expires_at = expires_at
+        store.is_active = True
+    db.commit()
+    db.refresh(store)
+    return store
+
+
+def _audit(db: Session, action: str, payload: Dict[str, Any], status_code: int) -> None:
+    db.add(AuditLog(action=action, request_payload=payload, status_code=status_code))
+    db.commit()
+
+
+# --- pertukaran token (bisa dimonkeypatch di tes; tanpa kredensial -> 503) --
+def _exchange_shopee_token(code: str, shop_id: int) -> Dict[str, Any]:
+    cfg = _shopee_cfg()
+    if not cfg["partner_id"] or not cfg["partner_key"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
+        )
+    waypoint = "/api/v2/auth/token/get"
+    timestamp = int(time.time())
+    sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
+    url = f"{cfg['base_url']}{waypoint}"
+    params = {"partner_id": cfg["partner_id"], "timestamp": timestamp, "sign": sign}
+    body = {"code": code, "shop_id": shop_id}
+    with httpx.Client(timeout=15.0) as client:
+        resp = client.post(url, params=params, json=body)
+        resp.raise_for_status()
+        data = resp.json()
+    if int(data.get("error", 0)) != 0:
+        # Pesan upstream mentah tidak diteruskan (mungkin memuat data sensitif).
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Shopee token exchange failed",
+        )
+    return data
+
+
+def _exchange_tiktok_token(code: str, state: Optional[str]) -> Dict[str, Any]:
+    """Penukaran token TikTok Shop memakai grant_type=authorized_code (wajib)."""
+    cfg = _tiktok_cfg()
+    if not cfg["app_key"] or not cfg["app_secret"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_APP_SECRET)",
+        )
+    url = f"{cfg['base_url']}/v2/token/get"
+    params = {
+        "app_key": cfg["app_key"],
+        "app_secret": cfg["app_secret"],
+        "auth_code": code,
+        "grant_type": "authorized_code",
+    }
+    with httpx.Client(timeout=15.0) as client:
+        resp = client.get(url, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+    if int(data.get("code", 0)) != 0:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="TikTok token exchange failed",
+        )
+    return data.get("data") or {}
+
+
+# --- callback endpoints (dipanggil sandbox/produksi marketplace) -------------
+@router.get("/api/v1/oauth/shopee/callback")
+def shopee_oauth_callback(
+    code: str = Query(..., description="Kode otorisasi dari sandbox Shopee (bukan password)"),
+    shop_id: int = Query(..., description="ID toko Shopee hasil otorisasi"),
+    workspace_id: Optional[str] = Query(None, description="Workspace pemilik toko (opsional)"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Terima code + shop_id dari Shopee, tukar token, simpan TERENKRIPSI.
+
+    Tidak menerima username/password penjual dalam bentuk apa pun.
+    """
+    token_data = _exchange_shopee_token(code, shop_id)
+    access_token = token_data.get("access_token") or ""
+    refresh_token = token_data.get("refresh_token") or ""
+    expire_in = int(token_data.get("expire_in") or 14400)
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_in)
+
+    store = _store_oauth_tokens(
+        db,
+        workspace_id=workspace_id,
+        platform="shopee",
+        store_name=f"Shopee Shop {shop_id}",
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=expires_at,
+    )
+    _audit(
+        db,
+        "oauth_shopee_callback",
+        {"shop_id": shop_id, "store_id": store.id, "workspace_id": store.workspace_id},
+        status.HTTP_200_OK,
+    )
+    return {
+        "success": True,
+        "platform": "shopee",
+        "shop_id": shop_id,
+        "store_id": store.id,
+        "workspace_id": store.workspace_id,
+        "token_expires_at": expires_at.isoformat(),
+    }
+
+
+@router.get("/api/v1/oauth/tiktok/callback")
+def tiktok_oauth_callback(
+    code: str = Query(..., description="Kode otorisasi dari sandbox TikTok Shop"),
+    state: Optional[str] = Query(None, description="State anti-CSRF dari alur TikTok"),
+    workspace_id: Optional[str] = Query(None, description="Workspace pemilik toko (opsional)"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Terima code + state dari TikTok Shop; tukar token dengan grant_type=authorized_code."""
+    # state hanya untuk audit anti-CSRF; nilainya tidak disimpan sebagai kredensial.
+    token_data = _exchange_tiktok_token(code, state)
+    access_token = token_data.get("access_token") or ""
+    refresh_token = token_data.get("refresh_token") or ""
+    expire_in = int(token_data.get("access_token_expire_in") or 2592000)
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_in)
+    shop_cipher = str(token_data.get("shop_cipher") or "")
+    store_name = f"TikTok Shop {shop_cipher}" if shop_cipher else "TikTok Shop"
+
+    store = _store_oauth_tokens(
+        db,
+        workspace_id=workspace_id,
+        platform="tiktok",
+        store_name=store_name,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=expires_at,
+    )
+    _audit(
+        db,
+        "oauth_tiktok_callback",
+        {"store_id": store.id, "workspace_id": store.workspace_id, "has_state": bool(state)},
+        status.HTTP_200_OK,
+    )
+    return {
+        "success": True,
+        "platform": "tiktok",
+        "store_id": store.id,
+        "workspace_id": store.workspace_id,
+        "token_expires_at": expires_at.isoformat(),
+    }
+
+

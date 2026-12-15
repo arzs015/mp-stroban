@@ -1,0 +1,315 @@
+"""Pengujian QA Sprint 4 — router OAuth, webhook, approval, read, assistant.
+
+Semua tes memakai mock (monkeypatch fungsi pertukaran token + AIRouter) —
+TIDAK PERNAH memanggil API marketplace/AI berbayar asli maupun toko produksi.
+"""
+import hashlib
+import hmac
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database import get_db
+from app.main import app
+from app.models import Base, MarketplaceStore, Workspace, ProductSKU, AdCampaignDaily
+from app.utils import decrypt_token, encrypt_token
+
+# Pakai file DB yang SAMA dengan test_store_permissions.py (Sprint 2): kedua
+# modul men-set app.dependency_overrides[get_db] saat import, jadi engine harus
+# menunjuk file yang sama agar override terakhir tetap membaca database yang benar.
+SQLALCHEMY_DATABASE_URL = "sqlite:///./test_db_tmp.db"
+engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def _override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+app.dependency_overrides[get_db] = _override_get_db
+client = TestClient(app)
+
+
+@pytest.fixture(autouse=True, scope="function")
+def setup_database():
+    Base.metadata.create_all(bind=engine)
+    yield
+    # Bersihkan baris tes ini saja (jangan drop_all: modul Sprint 2 berbagi file).
+    db = TestingSessionLocal()
+    try:
+        from app.models import AuditLog as _AL, ApprovalAction as _AA
+
+        db.query(_AA).delete(synchronize_session=False)
+        db.query(_AL).delete(synchronize_session=False)
+        db.query(AdCampaignDaily).delete(synchronize_session=False)
+        db.query(ProductSKU).delete(synchronize_session=False)
+        db.query(MarketplaceStore).delete(synchronize_session=False)
+        db.query(Workspace).delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
+def _make_workspace_store(platform="shopee", store_name="Toko QA"):
+    db = TestingSessionLocal()
+    ws = Workspace(name=f"WS {uuid.uuid4()}")
+    db.add(ws)
+    db.commit()
+    db.refresh(ws)
+    store = MarketplaceStore(
+        workspace_id=ws.id,
+        platform=platform,
+        store_name=store_name,
+        encrypted_access_token=encrypt_token("access-qa"),
+        encrypted_refresh_token=encrypt_token("refresh-qa"),
+        token_expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+    )
+    db.add(store)
+    db.commit()
+    db.refresh(store)
+    ws_id, store_id = ws.id, store.id
+    db.close()
+    return ws_id, store_id
+
+
+def test_openapi_exposes_all_required_routes():
+    paths = client.get("/openapi.json").json()["paths"]
+    for required in (
+        "/health",
+        "/api/v1/health",
+        "/api/v1/oauth/shopee/callback",
+        "/api/v1/oauth/tiktok/callback",
+        "/api/v1/webhooks/shopee",
+        "/api/v1/webhooks/tiktok",
+        "/api/v1/approvals/propose",
+        "/api/v1/approvals",
+        "/api/v1/approvals/{approval_id}/approve",
+        "/api/v1/approvals/{approval_id}/cancel",
+        "/api/v1/assistant/chat",
+        "/api/v1/stores/connections",
+        "/api/v1/profit/sku",
+        "/api/v1/ads/burn",
+    ):
+        assert required in paths, f"route hilang dari /docs: {required}"
+
+
+def test_shopee_oauth_callback_encrypts_tokens(monkeypatch):
+    import app.oauth_router as oauth
+
+    ws_id, _ = _make_workspace_store()
+
+    def fake_exchange(code, shop_id):
+        assert code == "sandbox-code-123"
+        assert shop_id == 123456
+        return {
+            "access_token": "sandbox_access_token_xyz",
+            "refresh_token": "sandbox_refresh_token_xyz",
+            "expire_in": 14400,
+        }
+
+    monkeypatch.setattr(oauth, "_exchange_shopee_token", fake_exchange)
+    res = client.get(
+        "/api/v1/oauth/shopee/callback",
+        params={"code": "sandbox-code-123", "shop_id": 123456, "workspace_id": ws_id},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["success"] is True and body["platform"] == "shopee"
+
+    db = TestingSessionLocal()
+    store = db.query(MarketplaceStore).filter(MarketplaceStore.id == body["store_id"]).first()
+    assert store is not None
+    assert "sandbox_access_token_xyz" not in store.encrypted_access_token
+    assert decrypt_token(store.encrypted_access_token) == "sandbox_access_token_xyz"
+    assert decrypt_token(store.encrypted_refresh_token) == "sandbox_refresh_token_xyz"
+    db.close()
+
+
+def test_tiktok_oauth_callback_uses_authorized_code(monkeypatch):
+    import app.oauth_router as oauth
+
+    ws_id, _ = _make_workspace_store(platform="tiktok", store_name="TikTok QA")
+
+    def fake_exchange(code, state):
+        assert code == "tt-code-abc"
+        assert state == "state-xyz"
+        return {
+            "access_token": "tt_access_xyz",
+            "refresh_token": "tt_refresh_xyz",
+            "access_token_expire_in": 2592000,
+            "shop_cipher": "cipher-1",
+        }
+
+    monkeypatch.setattr(oauth, "_exchange_tiktok_token", fake_exchange)
+    res = client.get(
+        "/api/v1/oauth/tiktok/callback",
+        params={"code": "tt-code-abc", "state": "state-xyz", "workspace_id": ws_id},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["success"] is True and body["platform"] == "tiktok"
+
+
+def test_oauth_without_credentials_returns_503_honestly(monkeypatch):
+    monkeypatch.delenv("SHOPEE_PARTNER_ID", raising=False)
+    monkeypatch.delenv("SHOPEE_PARTNER_KEY", raising=False)
+    res = client.get("/api/v1/oauth/shopee/callback", params={"code": "x", "shop_id": 1})
+    assert res.status_code == 503
+
+
+def test_tiktok_webhook_signature_and_idempotency(monkeypatch):
+    secret = "sandbox-tiktok-secret-qa"
+    monkeypatch.setenv("TIKTOK_APP_SECRET", secret)
+    payload = b'{"event_type":"ORDER_CREATED","event_id":"evt-001","data":{}}'
+    sig = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+
+    r1 = client.post(
+        "/api/v1/webhooks/tiktok",
+        content=payload,
+        headers={"Content-Type": "application/json", "X-TikTok-Signature": sig},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["duplicate"] is False
+    assert r1.json()["signature_verified"] is True
+
+    r2 = client.post(
+        "/api/v1/webhooks/tiktok",
+        content=payload,
+        headers={"Content-Type": "application/json", "X-TikTok-Signature": sig},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["duplicate"] is True
+
+    r3 = client.post(
+        "/api/v1/webhooks/tiktok",
+        content=payload,
+        headers={"Content-Type": "application/json", "X-TikTok-Signature": "deadbeef"},
+    )
+    assert r3.status_code == 401
+
+
+def test_shopee_webhook_sandbox_mode_and_idempotency(monkeypatch):
+    monkeypatch.delenv("SHOPEE_PARTNER_KEY", raising=False)
+    payload = b'{"event_id":"wh-1","code":3,"data":{"shop_id":99}}'
+    r1 = client.post("/api/v1/webhooks/shopee", content=payload, headers={"Content-Type": "application/json"})
+    assert r1.status_code == 200
+    assert r1.json()["duplicate"] is False
+    r2 = client.post("/api/v1/webhooks/shopee", content=payload, headers={"Content-Type": "application/json"})
+    assert r2.json()["duplicate"] is True
+
+
+def _propose(ws_id, store_id, idem="s4-idem-1"):
+    return client.post(
+        "/api/v1/approvals/propose",
+        json={
+            "workspace_id": ws_id,
+            "store_id": store_id,
+            "action_type": "update_price",
+            "payload_before": {"value": "100000"},
+            "payload_after": {"value": "120000"},
+            "idempotency_key": idem,
+        },
+    )
+
+
+def test_approve_never_jumps_to_executed():
+    ws_id, store_id = _make_workspace_store()
+    proposed = _propose(ws_id, store_id)
+    assert proposed.status_code == 201
+    assert proposed.json()["status"] == "pending_approval"
+    approval_id = proposed.json()["id"]
+
+    approved = client.post(f"/api/v1/approvals/{approval_id}/approve")
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "approved"
+    assert approved.json()["status"] != "executed"
+
+    # Approve kedua -> 409 (tidak boleh lompat status)
+    again = client.post(f"/api/v1/approvals/{approval_id}/approve")
+    assert again.status_code == 409
+
+    cancelled = client.post(f"/api/v1/approvals/{approval_id}/cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "rejected"
+
+
+def test_list_reads_and_assistant_endpoints(monkeypatch):
+    ws_id, store_id = _make_workspace_store()
+    db = TestingSessionLocal()
+    db.add(
+        ProductSKU(
+            store_id=store_id,
+            sku_code="SKU-LOSS-1",
+            product_name="Produk Rugi QA",
+            cogs=Decimal("180000.00"),
+            current_price=Decimal("150000.00"),
+            current_stock=10,
+        )
+    )
+    db.add(
+        AdCampaignDaily(
+            store_id=store_id,
+            campaign_name="Shopee Ads Boros QA",
+            spend=Decimal("290000.00"),
+            impressions=1000,
+            clicks=10,
+            conversions=0,
+            gmv=Decimal("450000.00"),
+            report_date=datetime.now(timezone.utc).date(),
+        )
+    )
+    db.commit()
+    db.close()
+
+    conns = client.get("/api/v1/stores/connections", params={"workspace_id": ws_id})
+    assert conns.status_code == 200
+    assert len(conns.json()) == 1 and conns.json()[0]["isConnected"] is True
+
+    profit = client.get("/api/v1/profit/sku", params={"workspace_id": ws_id})
+    assert profit.status_code == 200
+    assert len(profit.json()) == 1
+    assert profit.json()[0]["isLoss"] is True
+
+    burn = client.get("/api/v1/ads/burn", params={"workspace_id": ws_id})
+    assert burn.status_code == 200
+    assert any(b["campaign"] == "Shopee Ads Boros QA" for b in burn.json())
+
+    # Assistant tanpa kunci AI: fakta nyata dari DB, proposedActions saja,
+    # TIDAK PERNAH mengklaim executed.
+    import app.assistant_router as assistant_mod
+
+    monkeypatch.setattr(
+        assistant_mod.ai_router,
+        "call_llm",
+        lambda prompt, system_prompt=None: {
+            "provider": "none",
+            "response": "All AI providers failed or keys not configured.",
+            "success": False,
+            "errors": ["simulasi"],
+        },
+    )
+    chat = client.post(
+        "/api/v1/assistant/chat",
+        json={
+            "messages": [{"role": "user", "content": "SKU mana yang rugi?"}],
+            "workspace_id": ws_id,
+        },
+    )
+    assert chat.status_code == 200
+    body = chat.json()
+    assert body["isDemo"] is False
+    assert body["facts"], "fakta DB harus ikut terkirim walau AI mati"
+    assert "SKU-LOSS-1" in body["facts"][0]
+    assert body["proposedActions"], "usulan harus berupa propose, bukan executed"
+    assert "executed" not in body["message"].lower()
+
+

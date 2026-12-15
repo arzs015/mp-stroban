@@ -1,14 +1,11 @@
-import uuid
 from datetime import datetime
 from typing import Any, Dict
-from fastapi import FastAPI, Depends, HTTPException, status
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
-from .database import get_db
-from .models import ApprovalAction, Workspace, MarketplaceStore, AuditLog
-from .models import ApprovalAction, Workspace, MarketplaceStore, AuditLog, ProductSKU, OrderItem, ReturnRefund, SettlementFeeLine, AdCampaignDaily, AffiliateCommission
-from .profit import calculate_sku_net_profit
-from decimal import Decimal
+
+from .models import ApprovalAction
 
 
 app = FastAPI(
@@ -16,6 +13,15 @@ app = FastAPI(
     version="1.0.0",
     docs_url="/docs",
     redoc_url="/redoc",
+)
+
+# Frontend (Dyad/Vite) berjalan di origin berbeda saat pengembangan lokal.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 ALLOWED_ACTION_TYPES = {
@@ -66,65 +72,21 @@ def _to_response(record: ApprovalAction) -> ApprovalActionResponse:
 
 
 @app.get("/health")
+@app.get("/api/v1/health")
 def health_check():
+    # /api/v1/health: alias kompatibilitas untuk modal konfigurasi frontend.
     return {"status": "healthy", "service": "backend-api"}
 
 
-@app.post(
-    "/api/v1/approvals/propose",
-    response_model=ApprovalActionResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def propose_action(action: ApprovalActionCreate, db: Session = Depends(get_db)):
-    # Idempotency check
-    existing = db.query(ApprovalAction).filter(
-        ApprovalAction.idempotency_key == action.idempotency_key
-    ).first()
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="idempotency_key already used",
-        )
-    # Validate workspace exists
-    workspace = db.query(Workspace).filter(Workspace.id == action.workspace_id).first()
-    if workspace is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="workspace not found"
-        )
-    # Validate store exists and belongs to workspace
-    store = db.query(MarketplaceStore).filter(MarketplaceStore.id == action.store_id).first()
-    if store is None or store.workspace_id != workspace.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="store not found"
-        )
-    # Validate action_type
-    if action.action_type not in ALLOWED_ACTION_TYPES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="unsupported action_type",
-        )
-    record = ApprovalAction(
-        workspace_id=action.workspace_id,
-        store_id=action.store_id,
-        action_type=action.action_type,
-        payload_before=action.payload_before,
-        payload_after=action.payload_after,
-        status="pending_approval",
-        idempotency_key=action.idempotency_key,
-    )
-    db.add(record)
-    db.flush()
-    db.add(
-        AuditLog(
-            workspace_id=action.workspace_id,
-            action="propose_approval",
-            request_payload={
-                "idempotency_key": action.idempotency_key,
-                "action_type": action.action_type,
-            },
-            status_code=status.HTTP_201_CREATED,
-        )
-    )
-    db.commit()
-    db.refresh(record)
-    return _to_response(record)
+# --- Router Sprint 1-4 (didaftarkan di akhir agar imports tidak sirkuler) -----
+from .approvals_router import router as approvals_router  # noqa: E402
+from .assistant_router import router as assistant_router  # noqa: E402
+from .oauth_router import router as oauth_router  # noqa: E402
+from .reads_router import router as reads_router  # noqa: E402
+from .webhooks_router import router as webhooks_router  # noqa: E402
+
+app.include_router(oauth_router)
+app.include_router(webhooks_router)
+app.include_router(approvals_router)
+app.include_router(reads_router)
+app.include_router(assistant_router)
