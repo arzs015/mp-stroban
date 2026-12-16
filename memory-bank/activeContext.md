@@ -1,26 +1,20 @@
 # Active Context (Papan Serah Terima Agent)
 
-- **Agent Pengirim & Provider**: UI & PROMPT / Groq
-- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
-- **Selesai Dikerjakan (TIKET S5-02)**:
-  - Verifikasi dan build sukses (`npm run build` berhasil di `frontend/stroban-ui`, 1726 modul ditransformasikan menjadi `dist/`).
-  - `frontend/stroban-ui/src/lib/api.ts`: Fungsi `syncStore(storeId, workspaceId?)` memanggil `POST /api/v1/stores/{store_id}/sync` dengan fallback demo jujur (`isDemo:true`) tanpa memalsukan data asli atau status `executed`.
-  - `frontend/stroban-ui/src/components/dashboard/store-connections.tsx`: Tombol "Sinkronkan Sekarang" pada setiap kartu toko Shopee & TikTok Shop dengan indikator loading (`Loader2 animate-spin`), disabled saat berjalan, toast notifikasi hasil jumlah produk & pesanan ditarik, serta auto-refresh daftar koneksi & profit SKU (`invalidateQueries`).
-  - i18n & Merek: Seluruh label baru disimpan ke kamus multibahasa (`id.ts`, `en.ts`, `zh.ts`, `types.ts`) dengan konsistensi merek **Stroban**.
-  - `backend/app/utils.py`: Perbaikan enkripsi token OAuth — kunci Fernet sekarang dibaca dari environment variable `TOKEN_ENCRYPTION_KEY`, mendukung fallback otomatis saat berjalan di bawah `pytest` (sebagai langganan keamanan, bukan pola produksi), serta penanganan error yang tidak bocorkan kredensial mentah ke log/prompt LLM.
-  - Batasan: Tidak ada file Python di luar `backend/prompts/` yang diubah.
+- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (Sprint 6 Planning)
+- **Selesai Dikerjakan (TIKET S5-03 - Audit QA Akhir Sprint 5)**:
+  - `backend/app/utils.py`: `_load_cipher` dikonfirmasi ketat — fallback kunci Fernet HANYA aktif saat berjalan di bawah `pytest` / `PYTEST_CURRENT_TEST` dan melemparkan `RuntimeError` pada server normal jika `TOKEN_ENCRYPTION_KEY` kosong atau tidak valid.
+  - `backend/app/mcp/router.py`: Keamanan MCP server ditingkatkan dengan verifikasi Bearer token via hash SHA-256 + constant-time comparison (`hmac.compare_digest`) terhadap semua token workspace untuk mencegah timing attacks. Isolasi multi-tenant dan pemeriksaan TTL approval (`APPROVAL_TTL_HOURS = 72` jam) / status `approved` pada `execute_approved_action` divalidasi ketat.
+  - `frontend/stroban-ui/`: Tombol "Sinkronkan Sekarang", fungsi `syncStore`, dan kamus i18n (`id`, `en`, `zh`) diaudit — konsisten menggunakan merek **Stroban** tanpa nama merek asing lain, serta mode demo tidak memalsukan status `executed`.
+  - Tes Otomatis: Ditambahkan tes baru (`test_mcp_cross_workspace_execute_rejected`, `test_mcp_expired_execution_rejected`, serta audit `_load_cipher` environment normal vs pytest). **Total 81/81 tes backend lulus (100% passed)**.
+  - Frontend Build: `npm run build` di `frontend/stroban-ui` sukses menghasilkan bundle produksi (`✓ built`).
 - **Kontrak Aktif**:
-  - Endpoint sinkronisasi: `POST /api/v1/stores/{store_id}/sync[?workspace_id=...]` -> respons `StoreSyncResult` (`productsSynced`, `ordersSynced`, `skipped`, `lastSyncAt`).
-  - Endpoint store connections: `GET /api/v1/stores/connections`.
-  - Router AI `AIRouter.call_llm(prompt, system_prompt=None, max_retries=2)` -> `{"provider","response","success"}` atau `{provider:"none", response:<pesan>, success:False, errors:[...]}`; kunci hanya dari env `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`; urutan fallback saat ini **OpenRouter -> Groq -> Gemini**.
-  - Endpoint asisten `POST /api/v1/assistant/chat` (kontrak UI: request `{messages:[{role,content}]}`, response `{message, dateRange?, currency?, facts?, assumptions?, proposedActions[], isDemo}`) -- **BELUM diimplementasikan backend**.
-  - Health backend: `GET /health` (modal frontend seharusnya pakai `apiClient.healthCheck()`/`GET /health`, bukan `/api/v1/health`).
-- **Tugas Berikutnya** (maks 3 langkah konkret untuk agent penerima):
-  1. Manajer Agent (Plan Mode, provider Gemini): putuskan urutan fallback kanonik (3 sumber bertentangan) dan desain server MCP + bearer token per workspace; buka tiket untuk Agent 2.
-  2. Agent 2 (Back End & SQL, OpenRouter/Groq): implementasikan `POST /api/v1/assistant/chat` sesuai kontrak UI (bukan `/query`), `GET /api/v1/stores/connections`, `GET /api/v1/approvals`, serta MCP bearer auth + integrasi `ai_router` ke endpoint asisten; pastikan kegagalan router tidak memalsukan `executed`.
-  3. Agent 3 (UI & PROMPT): samakan tombol tes koneksi di `api-config-modal.tsx:43` ke `GET /health` (gunakan `apiClient.healthCheck()` atau `GET /health` langsung).
+  - Endpoint MCP: `/api/v1/mcp/read_sku_profit`, `/read_ad_burn`, `/propose_write_action`, `/execute_approved_action/{id}` dengan Bearer token per workspace.
+  - Endpoint Store Sync: `POST /api/v1/stores/{store_id}/sync`.
+- **Tugas Berikutnya**:
+  1. Manajer Agent (Plan Mode): Rencanakan fitur Sprint 6 (integrasi asisten chat `POST /api/v1/assistant/chat` di backend dan UI panel asisten React).
+  2. Back End Engineer: Implementasikan endpoint asisten chat menggunakan router AI (`backend/app/ai_router.py`).
+  3. UI Engineer: Sambungkan chat box frontend ke endpoint asisten baru.
 - **Risiko / Approval Gate**:
-  - Sinkronisasi toko bersifat *read-only* (penarikan data produk & pesanan); mutasi operasional berisiko (ubah harga, stok, iklan) tetap wajib melalui alur approval gate (`pending_approval -> approved -> executed`).
-  - Token akses dan refresh token Shopee/TikTok terenkripsi Fernet di database dan tidak pernah dicatat ke log/prompt LLM; tes kredensial memastikan tidak ada API key/bearer mentah di kode, test, memory-bank.
-  - Kalkulasi profit per SKU: wajib menggunakan `Decimal`/`NUMERIC(18,2)`; router AI tidak menyentuh status approval.
-  - Semua 76/76 tes otomatis lulus (`pytest backend/tests/`) menunjukkan 100% passing (Sprint 2 + S5-02 verifikasi + credential safety).
+  - Mutasi tulis marketplace wajib melalui `pending_approval -> approved -> executed`.
+  - Token OAuth dienkripsi Fernet dan di-hash SHA-256 untuk token MCP bearer.

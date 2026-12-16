@@ -9,6 +9,7 @@
 - Field uang sensitif tidak pernah masuk log; respons hanya berisi hasil aman.
 """
 import hashlib
+import hmac
 import logging
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
@@ -38,7 +39,7 @@ def verify_workspace_bearer(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ) -> Workspace:
-    """Verifikasi Bearer token workspace dari hash SHA-256 di database."""
+    """Verifikasi Bearer token workspace dari hash SHA-256 di database dengan constant-time comparison."""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -50,18 +51,19 @@ def verify_workspace_bearer(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Empty Bearer token"
         )
     token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-    record = (
-        db.query(WorkspaceToken)
-        .filter(WorkspaceToken.token_hash == token_hash)
-        .first()
-    )
-    if record is None:
+    all_tokens = db.query(WorkspaceToken).all()
+    matched_record = None
+    for record in all_tokens:
+        if record.token_hash and hmac.compare_digest(record.token_hash, token_hash):
+            matched_record = record
+            break
+    if matched_record is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid workspace token",
         )
     workspace = (
-        db.query(Workspace).filter(Workspace.id == record.workspace_id).first()
+        db.query(Workspace).filter(Workspace.id == matched_record.workspace_id).first()
     )
     if workspace is None:
         raise HTTPException(

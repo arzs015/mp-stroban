@@ -126,3 +126,52 @@ def test_no_unaudited_auth_surface_in_current_routes():
             assert "Security" not in annotation, (
                 f"Route {route.path} memakai Security tanpa audit isolasi auth QA"
             )
+
+
+def test_load_cipher_raises_runtime_error_in_normal_runtime_when_key_missing(monkeypatch):
+    """Di lingkungan server normal (bukan pytest), _load_cipher wajib raise RuntimeError jika kunci kosong."""
+    from app.utils import _load_cipher
+
+    monkeypatch.delenv("TOKEN_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    import sys
+    orig_modules = sys.modules.copy()
+    fake_modules = {k: v for k, v in orig_modules.items() if "pytest" not in k}
+    monkeypatch.setattr(sys, "modules", fake_modules)
+
+    with pytest.raises(RuntimeError, match="TOKEN_ENCRYPTION_KEY is not configured"):
+        _load_cipher()
+
+
+def test_load_cipher_raises_runtime_error_in_normal_runtime_when_key_invalid(monkeypatch):
+    """Di lingkungan server normal, _load_cipher wajib menolak kunci tidak valid tanpa fallback diam-diam."""
+    from app.utils import _load_cipher
+
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", "not-a-valid-fernet-key")
+    monkeypatch.delenv("ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    import sys
+    orig_modules = sys.modules.copy()
+    fake_modules = {k: v for k, v in orig_modules.items() if "pytest" not in k}
+    monkeypatch.setattr(sys, "modules", fake_modules)
+
+    with pytest.raises(RuntimeError, match="TOKEN_ENCRYPTION_KEY is not a valid Fernet key"):
+        _load_cipher()
+
+
+def test_load_cipher_allows_fallback_under_pytest(monkeypatch):
+    """Saat dijalankan di bawah pytest, _load_cipher menyediakan fallback Fernet yang valid."""
+    from app.utils import _load_cipher
+    from cryptography.fernet import Fernet
+
+    monkeypatch.delenv("TOKEN_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("ENCRYPTION_KEY", raising=False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_load_cipher_allows_fallback_under_pytest")
+
+    key, cipher = _load_cipher()
+    assert isinstance(cipher, Fernet)
+    assert len(key) == 44
+

@@ -235,3 +235,81 @@ def test_mcp_propose_and_execute_approval_gate():
     assert r_exec2.status_code == 200, r_exec2.text
     assert r_exec2.json()["status"] == "executed"
     assert r_exec2.json()["success"] is True
+
+
+def test_mcp_cross_workspace_execute_rejected() -> None:
+    """Workspace A tidak dapat mengeksekusi approval action milik Workspace B."""
+    ws_a, _ = _make_workspace_with_token(name="WS A", raw_token="token-ws-a")
+    ws_b, _ = _make_workspace_with_token(name="WS B", raw_token="token-ws-b")
+    store_a = _make_store(ws_a, datetime.now(timezone.utc) + timedelta(days=1))
+    store_b = _make_store(ws_b, datetime.now(timezone.utc) + timedelta(days=1))
+
+    r_prop = client.post(
+        "/api/v1/mcp/propose_write_action",
+        headers={"Authorization": "Bearer token-ws-b"},
+        json={
+            "store_id": store_b,
+            "action_type": "update_price",
+            "payload_before": {"price": 100000},
+            "payload_after": {"price": 200000},
+            "idempotency_key": "mcp-cross-ws-b",
+        },
+    )
+    assert r_prop.status_code == 200, r_prop.text
+    action_id_b = r_prop.json()["id"]
+
+    db = TestingSessionLocal()
+    act = db.query(ApprovalAction).filter_by(id=action_id_b).first()
+    act.status = "approved"
+    db.commit()
+    db.close()
+
+    # Workspace A mencoba eksekusi action milik Workspace B -> harus gagal (tidak ditemukan di WS A)
+    r_exec = client.post(
+        f"/api/v1/mcp/execute_approved_action/{action_id_b}",
+        headers={"Authorization": "Bearer token-ws-a"},
+    )
+    assert r_exec.status_code == 404, r_exec.text
+    # Pastikan status action B masih approved (tidak dieksekusi oleh A)
+    db = TestingSessionLocal()
+    act = db.query(ApprovalAction).filter_by(id=action_id_b).first()
+    assert act.status == "approved"
+    db.close()
+
+
+def test_mcp_expired_execution_rejected() -> None:
+    """Action yang telah melewati APPROVAL_TTL_HOURS ditolak saat eksekusi."""
+    ws_id, _ = _make_workspace_with_token(name="WS Expired", raw_token="token-exp")
+    store_id = _make_store(ws_id, datetime.now(timezone.utc) + timedelta(days=1))
+
+    r_prop = client.post(
+        "/api/v1/mcp/propose_write_action",
+        headers={"Authorization": "Bearer token-exp"},
+        json={
+            "store_id": store_id,
+            "action_type": "update_price",
+            "payload_before": {"price": 50000},
+            "payload_after": {"price": 60000},
+            "idempotency_key": "mcp-expired-idem",
+        },
+    )
+    assert r_prop.status_code == 200, r_prop.text
+    action_id = r_prop.json()["id"]
+
+    db = TestingSessionLocal()
+    act = db.query(ApprovalAction).filter_by(id=action_id).first()
+    act.status = "approved"
+    # Set created_at ke waktu yang sudah melewati TTL (72 jam)
+    act.created_at = datetime.now(timezone.utc) - timedelta(hours=73)
+    db.commit()
+    db.close()
+
+    r_exec = client.post(
+        f"/api/v1/mcp/execute_approved_action/{action_id}",
+        headers={"Authorization": "Bearer token-exp"},
+    )
+    assert r_exec.status_code == 410, r_exec.text
+    db = TestingSessionLocal()
+    act = db.query(ApprovalAction).filter_by(id=action_id).first()
+    assert act.status == "approved"  # tidak berubah menjadi executed
+    db.close()
