@@ -1,14 +1,13 @@
-- **Agent Pengirim & Provider**: UI & PROMPT / Groq (Fitur Hapus Koneksi Toko)
-- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq (Uji integrasi frontend & pytest suite)
+- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (Sprint 6 Planning & Handoff)
 - **Selesai Dikerjakan**: 
   - Multi-akun & anti-duplikat OAuth callback (Shopee by shop_id, TikTok Shop auto-resolve / authorization/202309/shops & cipher).
-  - Endpoint hapus koneksi toko: DELETE /api/v1/stores/{store_id} dengan isolasi tenant 404 & audit log.
-  - Uji pytest komprehensif: 81 passed, 0 failed.
+  - Endpoint hapus koneksi toko: `DELETE /api/v1/stores/{store_id}` dengan isolasi tenant 404, validasi workspace, serta cascade penghapusan relasi (`products_sku`, `orders`, `approval_actions`, dll).
+  - Uji pytest komprehensif: **83 passed, 0 failed**.
 - **Kontrak Aktif**:
-  - DELETE /api/v1/stores/{store_id}?workspace_id=...
+  - `DELETE /api/v1/stores/{store_id}?workspace_id=...`
   - OAuth callback Shopee & TikTok Shop dengan pencegahan duplikat akun.
 - **Tugas Berikutnya**:
-  - 1. UI & Prompt: Hubungkan endpoint DELETE /api/v1/stores/{store_id} dan multi-akun OAuth di React dashboard.
-  - 2. Pastikan prompt asisten AI siap di backend/prompts/.
-  - 3. Lakukan handoff lanjutan.
+  - 1. Manajer Agent (Plan Mode, provider Gemini): Lanjutkan ke perencanaan Sprint 6.
+  - 2. Integrasikan fitur asisten AI chat di backend dan UI.
 - **Risiko / Approval Gate**: OAuth token wajib terenkripsi Fernet, penghapusan koneksi toko wajib validasi workspace ID.

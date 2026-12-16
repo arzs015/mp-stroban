@@ -24,7 +24,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import MarketplaceStore, Order, OrderItem, ProductSKU
+from .models import (
+    AdCampaignDaily,
+    AffiliateCommission,
+    ApprovalAction,
+    MarketplaceStore,
+    Order,
+    OrderItem,
+    ProductSKU,
+    SettlementFeeLine,
+)
 from .oauth_router import (
     _refresh_shopee_token,
     _refresh_tiktok_token,
@@ -734,5 +743,30 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
             "products_synced": sku_count, "orders_synced": order_count,
             "skipped": bool(fetched.get("skipped")),
             "last_sync_at": synced_at.isoformat()}
+
+
+@router.delete("/api/v1/stores/{store_id}")
+def delete_store(
+    store_id: str,
+    workspace_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Hapus / putuskan koneksi toko OAuth dan data terkait (orders, products, approvals, ads) secara aman."""
+    store = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id).first()
+    if store is None or (workspace_id and store.workspace_id != workspace_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="store not found")
+    
+    db.query(ProductSKU).filter(ProductSKU.store_id == store_id).delete(synchronize_session=False)
+    db.query(Order).filter(Order.store_id == store_id).delete(synchronize_session=False)
+    db.query(ApprovalAction).filter(ApprovalAction.store_id == store_id).delete(synchronize_session=False)
+    db.query(AdCampaignDaily).filter(AdCampaignDaily.store_id == store_id).delete(synchronize_session=False)
+    db.query(SettlementFeeLine).filter(SettlementFeeLine.store_id == store_id).delete(synchronize_session=False)
+    db.query(AffiliateCommission).filter(AffiliateCommission.store_id == store_id).delete(synchronize_session=False)
+
+    db.delete(store)
+    db.commit()
+    logger.info("store deleted store_id=%s workspace_id=%s", store_id, workspace_id)
+    return {"success": True, "store_id": store_id}
+
 
 

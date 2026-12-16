@@ -1240,3 +1240,139 @@ def test_shopee_zero_products_skips_get_item_base_info(
     db.close()
 
 
+def test_delete_store_with_relations_cascades_properly() -> None:
+    """DELETE /api/v1/stores/{store_id} menghapus toko beserta produk, order, dan approval terkait via cascade."""
+    from app.database import get_db, Base
+    from app.main import app
+    from app.models import Workspace, MarketplaceStore, ProductSKU, Order, ApprovalAction
+    from app.utils import encrypt_token
+
+    engine = create_engine(
+        "sqlite:///:memory:?cache=shared", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    local_client = TestClient(app)
+
+    db = TestingSessionLocal()
+    try:
+        ws = Workspace(name="WS Delete Test")
+        db.add(ws)
+        db.commit()
+        db.refresh(ws)
+
+        store = MarketplaceStore(
+            workspace_id=ws.id,
+            platform="shopee",
+            store_name="Store to Delete",
+            encrypted_access_token=encrypt_token("acc"),
+            encrypted_refresh_token=encrypt_token("ref"),
+            token_expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+            is_active=True,
+        )
+        db.add(store)
+        db.commit()
+        db.refresh(store)
+
+        sku = ProductSKU(store_id=store.id, sku_code="SKU-DEL", product_name="Prod Del", cogs=1000)
+        db.add(sku)
+        order = Order(store_id=store.id, order_sn="ORD-DEL-1", order_status="completed", currency="IDR", occurred_at=datetime.now(timezone.utc))
+        db.add(order)
+        action = ApprovalAction(
+            workspace_id=ws.id,
+            store_id=store.id,
+            action_type="update_price",
+            payload_before={"price": 10},
+            payload_after={"price": 12},
+            status="pending_approval",
+            idempotency_key="idem-del-1",
+        )
+        db.add(action)
+        db.commit()
+        store_id = store.id
+        ws_id = ws.id
+    finally:
+        db.close()
+
+    # Hapus toko dengan workspace_id yang benar
+    r = local_client.delete(f"/api/v1/stores/{store_id}", params={"workspace_id": ws_id})
+    assert r.status_code == 200, r.text
+    assert r.json()["success"] is True
+
+    # Verifikasi bahwa store dan relasinya (cascade) sudah terhapus dari DB
+    db2 = TestingSessionLocal()
+    try:
+        assert db2.query(MarketplaceStore).filter_by(id=store_id).first() is None
+        assert db2.query(ProductSKU).filter_by(store_id=store_id).count() == 0
+        assert db2.query(Order).filter_by(store_id=store_id).count() == 0
+        assert db2.query(ApprovalAction).filter_by(store_id=store_id).count() == 0
+    finally:
+        db2.close()
+    app.dependency_overrides.clear()
+
+
+def test_delete_store_cross_workspace_returns_404() -> None:
+    """DELETE /api/v1/stores/{store_id} menolak dengan 404 jika workspace_id tidak cocok (isolasi tenant)."""
+    from app.database import get_db, Base
+    from app.main import app
+    from app.models import Workspace, MarketplaceStore
+    from app.utils import encrypt_token
+
+    engine = create_engine(
+        "sqlite:///:memory:?cache=shared", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    local_client = TestClient(app)
+
+    db = TestingSessionLocal()
+    try:
+        ws1 = Workspace(name="WS 1 Delete")
+        ws2 = Workspace(name="WS 2 Delete")
+        db.add_all([ws1, ws2])
+        db.commit()
+        db.refresh(ws1)
+        db.refresh(ws2)
+
+        store = MarketplaceStore(
+            workspace_id=ws1.id,
+            platform="shopee",
+            store_name="Store WS1",
+            encrypted_access_token=encrypt_token("acc"),
+            encrypted_refresh_token=encrypt_token("ref"),
+            token_expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+            is_active=True,
+        )
+        db.add(store)
+        db.commit()
+        db.refresh(store)
+        store_id = store.id
+        ws2_id = ws2.id
+    finally:
+        db.close()
+
+    # WS2 mencoba menghapus toko milik WS1 -> harus 404
+    r = local_client.delete(f"/api/v1/stores/{store_id}", params={"workspace_id": ws2_id})
+    assert r.status_code == 404, r.text
+    app.dependency_overrides.clear()
+
+
+
