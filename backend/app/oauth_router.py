@@ -540,6 +540,18 @@ def tiktok_oauth_callback(
     shop_cipher = str(token_data.get("shop_cipher") or "")
     store_name = f"TikTok Shop {shop_cipher}" if shop_cipher else "TikTok Shop"
 
+    if workspace_id is not None:
+        existing_store = (
+            db.query(MarketplaceStore)
+            .filter(
+                MarketplaceStore.workspace_id == workspace_id,
+                MarketplaceStore.platform == "tiktok",
+            )
+            .first()
+        )
+        if existing_store is not None:
+            store_name = existing_store.store_name
+
     store = _store_oauth_tokens(
         db,
         workspace_id=workspace_id,
