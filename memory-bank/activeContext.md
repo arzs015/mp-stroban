@@ -1,6 +1,20 @@
 - **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
 - **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (atau QA & TESTER)
 - **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
+- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
+- **Selesai Dikerjakan**:
+  - Menyelesaikan QA akhir untuk fitur tombol OAuth multi-akun (`+ Tambah Toko Shopee` & `+ Tambah Toko TikTok`).
+  - Memverifikasi endpoint `backend/app/oauth_router.py`: TikTok menggunakan `TIKTOK_SERVICE_ID` dan Shopee sesuai `SHOPEE_ENV`.
+  - Menjalankan tes `pytest -q` di `backend/`: **87 passed**.
+  - Menjalankan `npx tsc --noEmit` dan `npm run build` di `frontend/stroban-ui`: sukses tanpa error.
+  - Memastikan `.env`, `stroban_dev.db`, dan token tidak ikut ter-stage (`git status` bersih dari kredensial).
+  - Melakukan commit dan push ke `origin/main` dengan hash commit `e9af1d399e2d754659baa10e6479439318067de6`.
+- **Kontrak Aktif**:
+  - Fitur multi-akun OAuth Shopee & TikTok siap digunakan di produksi dengan pengujian unit & build lengkap.
+- **Tugas Berikutnya**:
+  - 1. Memulai iterasi fitur berikutnya di bawah arahan Manajer Agent.
+
 - **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
 - **Selesai Dikerjakan**:
   - Menambahkan tombol auth untuk menghubungkan akun baru Shopee dan TikTok Shop pada komponen Status Koneksi OAuth Toko (`StoreConnections`) di `frontend/stroban-ui` dengan branding **Stroban**:
