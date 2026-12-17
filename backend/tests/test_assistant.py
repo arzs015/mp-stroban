@@ -3,9 +3,9 @@ from fastapi.testclient import TestClient
 import sqlite3
 import json
 import os
-from backend.app.main import app
-from backend.app.database import engine, Base
-from backend.app.models import Workspace, MarketplaceStore, ProductSKU
+from app.main import app
+from app.database import engine, Base
+from app.models import Workspace, MarketplaceStore, ProductSKU
 
 client = TestClient(app)
 DB_PATH = r'd:\project\mp-stroban\backend\stroban_dev.db'
