@@ -1,13 +1,14 @@
-- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
-- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (Sprint 6 Planning & Handoff)
-- **Selesai Dikerjakan**: 
-  - Multi-akun & anti-duplikat OAuth callback (Shopee by shop_id, TikTok Shop auto-resolve / authorization/202309/shops & cipher).
-  - Endpoint hapus koneksi toko: `DELETE /api/v1/stores/{store_id}` dengan isolasi tenant 404, validasi workspace, serta cascade penghapusan relasi (`products_sku`, `orders`, `approval_actions`, dll).
-  - Uji pytest komprehensif: **83 passed, 0 failed**.
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter
+- **Agent Penerima & Provider Berikutnya**: UI & PROMPT / Groq
+- **Selesai Dikerjakan**:
+  - Menyusun kerangka Sprint 6: ackend/app/ai_router.py (multi-model dengan fallback), ackend/app/assistant.py (POST /api/v1/assistant/chat), modul prompt multi-bahasa (ackend/prompts/), dan tes integrasi ackend/tests/test_assistant.py.
 - **Kontrak Aktif**:
-  - `DELETE /api/v1/stores/{store_id}?workspace_id=...`
-  - OAuth callback Shopee & TikTok Shop dengan pencegahan duplikat akun.
+  - Endpoint POST /api/v1/assistant/chat menerima {workspace_id, store_id, message, locale} dan mengembalikan {reply, detected_action, status}.
+  - Tabel pproval_actions mencatat usulan aksi tulis dengan status pending_approval tanpa mutasi langsung ke marketplace.
 - **Tugas Berikutnya**:
-  - 1. Manajer Agent (Plan Mode, provider Gemini): Lanjutkan ke perencanaan Sprint 6.
-  - 2. Integrasikan fitur asisten AI chat di backend dan UI.
-- **Risiko / Approval Gate**: OAuth token wajib terenkripsi Fernet, penghapusan koneksi toko wajib validasi workspace ID.
+  - 1. Menyusun komponen UI React/TypeScript di rontend/ (bersama Dyad) untuk chat asisten dan kartu konfirmasi approval.
+  - 2. Menyempurnakan modul prompt multi-bahasa (id, en, zh).
+  - 3. Menghubungkan tombol konfirmasi persetujuan di frontend dengan endpoint approval backend.
+- **Risiko / Approval Gate**: 
+  - Token OAuth dan kredensial sensitif disensor sebelum dikirim ke LLM.
+  - Aksi tulis wajib melalui pproval_actions (pending_approval -> pproved -> executed) dengan verifikasi workspace.

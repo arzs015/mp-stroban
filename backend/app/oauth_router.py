@@ -217,13 +217,13 @@ def _shopee_expires_at(token_data: Dict[str, Any]) -> datetime:
     return datetime.now(timezone.utc) + timedelta(seconds=seconds)
 
 
-def _refresh_shopee_token(refresh_token: str) -> Dict[str, Any]:
+def _refresh_shopee_token(refresh_token: str, shop_id: int) -> Dict[str, Any]:
     """Refresh token Shopee Partner API v2: POST /api/v2/auth/access_token/get.
 
     Host dipilih dari SHOPEE_ENV (sandbox/production) via _shopee_cfg; sign
     mengikuti rumus publik partner_id+waypoint+timestamp. Body memuat
-    refresh_token + partner_id. Exception httpx mentah tidak diteruskan ke
-    log/respons (URL memuat sign). Error upstream diredaksi dari partner_key,
+    refresh_token + partner_id + shop_id. Exception httpx mentah tidak diteruskan
+    ke log/respons (URL memuat sign). Error upstream diredaksi dari partner_key,
     refresh token lama, dan token baru sebelum menjadi detail 400.
     """
     cfg = _shopee_cfg()
@@ -237,7 +237,7 @@ def _refresh_shopee_token(refresh_token: str) -> Dict[str, Any]:
     sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
     url = f"{cfg['base_url']}{waypoint}"
     params = {"partner_id": cfg["partner_id"], "timestamp": timestamp, "sign": sign}
-    body = {"refresh_token": refresh_token, "partner_id": int(cfg["partner_id"])}
+    body = {"refresh_token": refresh_token, "partner_id": int(cfg["partner_id"]), "shop_id": int(shop_id)}
     try:
         with httpx.Client(timeout=15.0) as client:
             resp = client.post(url, params=params, json=body)

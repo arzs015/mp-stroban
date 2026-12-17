@@ -698,7 +698,8 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
             )
         try:
             if platform == "shopee":
-                rdata = _refresh_shopee_token(refresh_plain)
+                shop_id = int(store.store_name.rsplit(" ", 1)[-1])
+                rdata = _refresh_shopee_token(refresh_plain, shop_id)
                 new_acc = rdata.get("access_token") or ""
                 new_ref = rdata.get("refresh_token") or refresh_plain
                 new_expires = _shopee_expires_at(rdata)

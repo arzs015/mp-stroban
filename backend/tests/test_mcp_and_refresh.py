@@ -166,6 +166,65 @@ def test_auto_refresh_token_on_sync_expired(monkeypatch):
     db.close()
 
 
+def test_shopee_refresh_token_includes_shop_id(monkeypatch):
+    """Shopee refresh token memanggil _refresh_shopee_token dengan shop_id (int) di body JSON."""
+    ws_id, _ = _make_workspace_with_token()
+    expired_at = datetime.now(timezone.utc) - timedelta(minutes=2)
+    store_id = _make_store(ws_id, expired_at, platform="shopee")
+    captured = {}
+
+    def fake_refresh(refresh_token, shop_id):
+        captured["shop_id"] = shop_id
+        captured["called"] = True
+        return {
+            "access_token": "MUST_NOT_APPEAR_NEW_ACCESS",
+            "refresh_token": "MUST_NOT_APPEAR_NEW_REFRESH",
+            "access_token_expire_in": 9999999999,
+        }
+
+    import app.oauth_router as oauth_mod
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(oauth_mod, "_refresh_shopee_token", fake_refresh)
+    monkeypatch.setattr(sync_mod, "_refresh_shopee_token", fake_refresh)
+
+    class _FakeResp:
+        def __init__(self, data):
+            self._data = data
+            self.is_error = False
+            self.status_code = 200
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params, headers=None):
+            return _FakeResp({"error": "", "message": "", "response": {"item_list": [], "order_list": []}})
+
+        def post(self, url, *, params, headers, content):
+            return _FakeResp({"error": "", "message": "", "response": {}})
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_PARTNER_KEY")
+    monkeypatch.delenv("SHOPEE_API_BASE_URL", raising=False)
+
+    r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": ws_id})
+    assert r.status_code == 200, r.text
+    assert captured.get("called") is True
+    assert captured.get("shop_id") == 123456
+    assert isinstance(captured.get("shop_id"), int)
+
+
 def test_mcp_bearer_auth_and_tenant_isolation():
     """MCP: Header Bearer token SHA-256 wajib; isolasi tenant antar workspace."""
     ws_1, _ = _make_workspace_with_token(name="WS 1", raw_token="token-ws-1")
