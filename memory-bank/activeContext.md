@@ -1,3 +1,42 @@
+- **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
+- **Selesai Dikerjakan**:
+  - Menyelesaikan Sprint 7 Ticket S7-02 (UI Manajemen HPP / COGS per SKU di `frontend/stroban-ui/`):
+    - Menambahkan helper API di `frontend/stroban-ui/src/lib/api.ts` untuk `getProductSkus`, `updateSkuCogs`, dan `bulkUpdateSkuCogs`.
+    - Menambahkan kolom input HPP / COGS interaktif per baris beserta tombol "Simpan" satuan dan opsi "Simpan Semua Perubahan HPP" (bulk) di `frontend/stroban-ui/src/components/dashboard/sku-profit-table.tsx`.
+    - Validasi UI lengkap: angka `>= 0`, pencegahan nilai kosong/negatif dengan notifikasi toast, indikator loading saat menyimpan, serta pembaruan kueri Profit per SKU secara otomatis agar kalkulasi margin dan profit bersih ter-refresh instan.
+    - Lokalisasi i18n 3 bahasa (`id`, `en`, `zh`) yang konsisten dengan brand "Stroban".
+    - Verifikasi build sukses dengan `npx tsc --noEmit` dan `npm run build`.
+- **Kontrak Aktif**:
+  - Integrasi UI frontend dengan endpoint HPP backend: `GET /api/v1/products/skus`, `PATCH /api/v1/products/skus/{sku_id}/cogs`, dan `POST /api/v1/products/skus/cogs/bulk`.
+- **Tugas Berikutnya**:
+  - 1. Menjalankan pengujian integrasi dan QA akhir oleh QA & TESTER (`backend/tests/` dan pengujian end-to-end UI).
+  - 2. Menyiapkan rilis penuh Sprint 7.
+- **Risiko / Approval Gate**:
+  - Validasi desimal HPP `>= 0` di sisi UI dan backend berjalan konsisten; mutasi HPP memperbarui audit logs dan kalkulasi profit bersih secara instan tanpa mengorbankan isolasi tenant.
+
+
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (atau QA & TESTER / Groq)
+- **Selesai Dikerjakan**:
+  - Menyelesaikan Sprint 7 Ticket S7-01 (Manajemen HPP / COGS per SKU di `backend/`):
+    - `GET /api/v1/products/skus?workspace_id=...&store_id=...` (daftar SKU dengan `cogs` presisi `Decimal` / `NUMERIC(18,2)` dan tanpa token OAuth).
+    - `PATCH /api/v1/products/skus/{sku_id}/cogs` (`cogs >= 0`, isolasi tenant `404` jika SKU bukan milik workspace, mencatat ke `audit_logs`).
+    - `POST /api/v1/products/skus/cogs/bulk` (update HPP massal dalam satu transaksi DB dengan isolasi workspace).
+    - Menyesuaikan `GET /api/v1/profit/sku` agar menghitung profit bersih menggunakan kolom `cogs` terbaru dari database.
+    - Menjaga agar `POST /api/v1/stores/{store_id}/sync` tidak menimpa/mereset `cogs` yang sudah diatur pengguna.
+    - Menambahkan unit test komprehensif di `backend/tests/test_sprint7_hpp.py` (86/86 test lulus 100%).
+- **Kontrak Aktif**:
+  - Endpoint manajemen HPP: `GET /api/v1/products/skus`, `PATCH /api/v1/products/skus/{sku_id}/cogs`, `POST /api/v1/products/skus/cogs/bulk`.
+  - Kalkulasi profit per SKU `GET /api/v1/profit/sku` menggunakan `cogs` dari tabel `products_sku`.
+  - Sync toko tidak menimpa `cogs`.
+- **Tugas Berikutnya**:
+  - 1. Menjalankan verifikasi akhir QA / Handoff ke QA & TESTER.
+  - 2. Menyiapkan rilis fitur Sprint 7.
+- **Risiko / Approval Gate**:
+  - HPP/COGS wajib bertipe presisi desimal (`NUMERIC(18,2)` / `Decimal`), penolakan nilai negatif dengan kode 422, dan isolasi ketat per workspace.
+
+
 - **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
 - **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
 - **Selesai Dikerjakan**:
