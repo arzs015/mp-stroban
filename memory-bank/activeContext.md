@@ -1,22 +1,20 @@
-- **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
-- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
+- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
 - **Selesai Dikerjakan**:
-  - Menyelesaikan Sprint 6 Ticket 3 di `frontend/stroban-ui`:
-    - Memperbarui `assistant-chat.tsx` untuk menampilkan ringkasan fakta SQL dari backend (`facts` untuk profit SKU dan `burn_facts` / fakta iklan boros) secara rapi dan terstruktur, beserta indikator jujur (`isDemo` / `provider` status) bila AI sedang fallback atau menggunakan mode simulasi.
-    - Menambahkan kartu konfirmasi `pending_approval` otomatis di bawah pesan asisten ketika respons memuat usulan aksi tulis (`proposedActions` dengan `approval_id` / `actionType`), memuat nama toko, platform, target SKU/kampanye, nilai lama vs nilai baru, masa berlaku (`expiresAt`), serta tombol **Setujui & Terapkan** (`POST /api/v1/approvals/{id}/approve`) dan **Batalkan** (`POST /api/v1/approvals/{id}/cancel`).
-    - Memastikan tidak ada mutasi marketplace langsung dan status `executed` tidak dipalsukan dalam mode demo.
-    - Menambahkan seluruh label teks baru ke dalam kamus i18n (`id.ts`, `en.ts`, `zh.ts`, dan `types.ts`).
-    - Memverifikasi `npx tsc --noEmit` dan `npm run build` sukses tanpa error.
+  - Menjalankan seluruh rangkaian tes QA akhir Sprint 6 di `backend/` menggunakan `backend/.venv` (`pytest`):
+    - **85/85 tests passed (100% lulus)** termasuk `test_assistant.py`, `test_ai_router.py`, `test_approval_flow.py`, `test_store_permissions.py`, dan `test_credential_safety.py`.
+    - Memverifikasi endpoint `POST /api/v1/assistant/chat` merespons dengan benar (`facts`, `burn_facts`, dan usulan `pending_approval`).
+    - Memastikan keamanan token OAuth (tidak ada `encrypted_access_token` / `refresh_token` / rahasia yang bocor ke respons LLM atau log).
+    - Menguji isolasi multi-tenant (`workspace_A` tidak dapat mengakses atau menyetujui usulan `workspace_B`).
+    - Menguji rantai fallback `ai_router.py` (Groq -> Gemini -> OpenRouter -> respons jujur dengan fakta SQL utuh bila semua kunci kosong/gagal).
+    - Memverifikasi alur approval (`pending_approval` -> `approved` via `/approve` atau `rejected` via `/cancel`).
 - **Kontrak Aktif**:
-  - `POST /api/v1/assistant/chat` merespons dengan `{ message, dateRange, currency, facts, burn_facts, assumptions, proposedActions, isDemo, provider }`.
-  - Endpoint persetujuan `/api/v1/approvals/{id}/approve` dan `/api/v1/approvals/{id}/cancel` mengelola transisi status `pending_approval` -> `approved` / `rejected`.
+  - Seluruh endpoint REST API backend dan MCP tool telah teruji stabil dan patuh pada aturan keamanan penulisan/persetujuan mutasi marketplace.
 - **Tugas Berikutnya**:
-  - 1. Mengaktifkan `04-qa-tester-agent.md` (`Act Mode`, Groq / Gemini) untuk menjalankan pengujian end-to-end (`pytest`) terhadap seluruh komponen backend dan integrasi AI router.
-  - 2. Memastikan pengujian mock Shopee, TikTok Shop, Gemini, Groq, dan OpenRouter berjalan stabil.
-  - 3. Meninjau kesiapan rilis Sprint 6.
+  - 1. Melakukan peninjauan akhir rilis Sprint 6 bersama Manajer Agent.
+  - 2. Menyiapkan dokumentasi rilis dan siap untuk transisi ke Sprint berikutnya.
 - **Risiko / Approval Gate**:
-  - Kredensial OAuth dan API key dijaga ketat di backend melalui environment variable.
-  - Aksi tulis wajib melalui antrean approval eksplisit pengguna.
+  - Semua aksi tulis ke marketplace tetap terkunci di balik tabel `approval_actions` dengan verifikasi workspace.
 
 
 
