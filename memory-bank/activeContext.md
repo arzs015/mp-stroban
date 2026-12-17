@@ -1,3 +1,24 @@
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
+- **Agent Penerima & Provider Berikutnya**: UI & PROMPT / Groq & Gemini
+- **Selesai Dikerjakan**:
+  - Menyelesaikan Sprint 6 Ticket 1 dan Ticket 2 di `backend/`:
+    - Mengoptimalkan `backend/app/assistant_router.py` untuk menyertakan daftar toko terhubung (hanya id, platform, store_name, is_connected, last_sync_at tanpa token rahasia), ringkasan profit SKU (`read_sku_profit`), dan iklan boros (`read_ad_burn`) dengan filter ketat `workspace_id` dan `store_id`, serta presisi uang `Decimal` hingga serialisasi JSON IDR.
+    - Menambahkan loader prompt multi-bahasa (`id`, `en`, `zh`) di `backend/prompts/` (`analyst.md`, `ads_auditor.md`, `action_proposer.md`, `system_prompts.json`).
+    - Menerapkan `detect_intent(message)` untuk pemilihan prompt otomatis (`analyst`, `ads_auditor`, `action_proposer`) yang diteruskan ke `ai_router.py` (Groq -> Gemini -> OpenRouter fallback; dengan fallback jujur bila semua kunci kosong/gagal tanpa mengubah fakta SQL).
+    - Memastikan usulan aksi tulis dari chat tetap hanya mencatat record `pending_approval` di `approval_actions` dengan `idempotency_key` unik (`chat-idem-<uuid>`) dan mengembalikan `approval_id` tanpa mutasi langsung.
+    - Menjalankan seluruh unit test (`pytest`) dengan **85 tests passed** tanpa kendala.
+- **Kontrak Aktif**:
+  - Endpoint `POST /api/v1/assistant/chat` menerima `{workspace_id, store_id, messages, locale}` dan mengembalikan `{message, dateRange, currency, facts, assumptions, proposedActions, isDemo, provider}`.
+  - Tabel `approval_actions` menyimpan usulan aksi tulis dengan status awal `pending_approval` yang memerlukan persetujuan eksplisit pengguna sebelum dieksekusi melalui `execute_approved_action`.
+- **Tugas Berikutnya**:
+  - 1. Menyusun komponen UI React/TypeScript di `frontend/` (bersama Dyad) untuk chat asisten dan kartu konfirmasi approval.
+  - 2. Menyempurnakan modul prompt multi-bahasa (`id`, `en`, `zh`) pada antarmuka frontend.
+  - 3. Menghubungkan tombol konfirmasi persetujuan di frontend dengan endpoint approval backend.
+- **Risiko / Approval Gate**:
+  - Token OAuth dan kredensial sensitif disensor sebelum dikirim ke LLM.
+  - Aksi tulis wajib melalui antrean `approval_actions` (`pending_approval` -> `approved` -> `executed`) dengan verifikasi workspace.
+
+
 - **Agent Pengirim & Provider**: Back End & SQL / OpenRouter
 - **Agent Penerima & Provider Berikutnya**: UI & PROMPT / Groq
 - **Selesai Dikerjakan**:
