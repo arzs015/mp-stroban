@@ -17,7 +17,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
 from .database import get_db
@@ -192,6 +193,17 @@ def _store_oauth_tokens(
     db.commit()
     db.refresh(store)
     return store
+def _check_frontend_redirect(request: Request, platform: str, store_id: str) -> Optional[RedirectResponse]:
+    """Cek apakah request berasal dari browser dan kembalikan RedirectResponse bila ya."""
+    accept = request.headers.get("accept", "")
+    format_query = request.query_params.get("format", "")
+    is_browser = "text/html" in accept and format_query.lower() != "json"
+    if is_browser:
+        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().rstrip("/")
+        redirect_url = f"{frontend_url}/?oauth=success&platform={platform}&store_id={store_id}"
+        return RedirectResponse(url=redirect_url, status_code=303)
+    return None
+
 
 
 def _audit(db: Session, action: str, payload: Dict[str, Any], status_code: int) -> None:
@@ -548,8 +560,11 @@ def get_tiktok_authorize_url(
             detail=f"Workspace with id '{workspace_id}' not found",
         )
 
-    cfg = _tiktok_cfg()
-    if not cfg["app_key"]:
+    tiktok_service_id = (os.getenv("TIKTOK_SERVICE_ID") or "").strip()
+    tiktok_app_key = (os.getenv("TIKTOK_APP_KEY") or "").strip()
+    service_id_to_use = tiktok_service_id or tiktok_app_key
+
+    if not service_id_to_use:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_SERVICE_ID)",
@@ -562,7 +577,7 @@ def get_tiktok_authorize_url(
 
     import urllib.parse
     query_params = {
-        "service_id": cfg["app_key"],
+        "service_id": service_id_to_use,
         "state": workspace_id,
     }
     if redirect_url:
@@ -577,11 +592,12 @@ def get_tiktok_authorize_url(
 
 @router.get("/api/v1/oauth/shopee/callback")
 def shopee_oauth_callback(
+    request: Request,
     code: str = Query(..., description="Kode otorisasi dari sandbox Shopee (bukan password)"),
     shop_id: int = Query(..., description="ID toko Shopee hasil otorisasi"),
     workspace_id: Optional[str] = Query(None, description="Workspace pemilik toko (opsional)"),
     db: Session = Depends(get_db),
-) -> Dict[str, Any]:
+) -> Any:
     """Terima code + shop_id dari Shopee, tukar token, simpan TERENKRIPSI.
 
     Tidak menerima username/password penjual dalam bentuk apa pun.
@@ -607,6 +623,9 @@ def shopee_oauth_callback(
         {"shop_id": shop_id, "store_id": store.id, "workspace_id": store.workspace_id},
         status.HTTP_200_OK,
     )
+    redirect_resp = _check_frontend_redirect(request, "shopee", store.id)
+    if redirect_resp is not None:
+        return redirect_resp
     return {
         "success": True,
         "platform": "shopee",
@@ -619,11 +638,12 @@ def shopee_oauth_callback(
 
 @router.get("/api/v1/oauth/tiktok/callback")
 def tiktok_oauth_callback(
+    request: Request,
     code: str = Query(..., description="Kode otorisasi dari sandbox TikTok Shop"),
     state: Optional[str] = Query(None, description="State anti-CSRF dari alur TikTok"),
     workspace_id: Optional[str] = Query(None, description="Workspace pemilik toko (opsional)"),
     db: Session = Depends(get_db),
-) -> Dict[str, Any]:
+) -> Any:
     """Terima code + state dari TikTok Shop; tukar token dengan grant_type=authorized_code."""
     # state hanya untuk audit anti-CSRF; nilainya tidak disimpan sebagai kredensial.
     token_data = _exchange_tiktok_token(code, state)
@@ -660,6 +680,9 @@ def tiktok_oauth_callback(
         {"store_id": store.id, "workspace_id": store.workspace_id, "has_state": bool(state)},
         status.HTTP_200_OK,
     )
+    redirect_resp = _check_frontend_redirect(request, "tiktok", store.id)
+    if redirect_resp is not None:
+        return redirect_resp
     return {
         "success": True,
         "platform": "tiktok",

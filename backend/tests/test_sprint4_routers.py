@@ -837,11 +837,13 @@ def test_oauth_authorize_urls_endpoint(monkeypatch):
     old_pkey = os.environ.get("SHOPEE_PARTNER_KEY")
     old_tkey = os.environ.get("TIKTOK_APP_KEY")
     old_tsec = os.environ.get("TIKTOK_APP_SECRET")
+    old_tsid = os.environ.get("TIKTOK_SERVICE_ID")
 
     os.environ.pop("SHOPEE_PARTNER_ID", None)
     os.environ.pop("SHOPEE_PARTNER_KEY", None)
     os.environ.pop("TIKTOK_APP_KEY", None)
     os.environ.pop("TIKTOK_APP_SECRET", None)
+    os.environ.pop("TIKTOK_SERVICE_ID", None)
 
     try:
         res = client.get("/api/v1/oauth/shopee/authorize-url", params={"workspace_id": ws_id})
@@ -854,7 +856,7 @@ def test_oauth_authorize_urls_endpoint(monkeypatch):
         os.environ["SHOPEE_PARTNER_ID"] = "123456"
         os.environ["SHOPEE_PARTNER_KEY"] = "SECRET_SHOPEE_KEY_MUST_NOT_LEAK"
         os.environ["SHOPEE_ENV"] = "sandbox"
-        os.environ["TIKTOK_APP_KEY"] = "tt_service_id_999"
+        os.environ["TIKTOK_APP_KEY"] = "tt_app_key_999"
         os.environ["TIKTOK_APP_SECRET"] = "SECRET_TIKTOK_KEY_MUST_NOT_LEAK"
 
         res_shopee = client.get("/api/v1/oauth/shopee/authorize-url", params={"workspace_id": ws_id})
@@ -868,15 +870,24 @@ def test_oauth_authorize_urls_endpoint(monkeypatch):
         assert "SECRET_SHOPEE_KEY_MUST_NOT_LEAK" not in data_shopee["authorize_url"]
         assert "SECRET_SHOPEE_KEY_MUST_NOT_LEAK" not in str(data_shopee)
 
+        # Test dengan TIKTOK_APP_KEY (fallback)
         res_tiktok = client.get("/api/v1/oauth/tiktok/authorize-url", params={"workspace_id": ws_id})
         assert res_tiktok.status_code == 200
         data_tiktok = res_tiktok.json()
         assert data_tiktok["platform"] == "tiktok"
         assert "authorize_url" in data_tiktok
         assert ws_id in data_tiktok["authorize_url"]
-        assert "tt_service_id_999" in data_tiktok["authorize_url"]
+        assert "tt_app_key_999" in data_tiktok["authorize_url"]
         assert "SECRET_TIKTOK_KEY_MUST_NOT_LEAK" not in data_tiktok["authorize_url"]
         assert "SECRET_TIKTOK_KEY_MUST_NOT_LEAK" not in str(data_tiktok)
+
+        # Test prioritas TIKTOK_SERVICE_ID di atas TIKTOK_APP_KEY
+        os.environ["TIKTOK_SERVICE_ID"] = "tt_service_id_777"
+        res_tiktok_service = client.get("/api/v1/oauth/tiktok/authorize-url", params={"workspace_id": ws_id})
+        assert res_tiktok_service.status_code == 200
+        data_tiktok_service = res_tiktok_service.json()
+        assert "tt_service_id_777" in data_tiktok_service["authorize_url"]
+        assert "tt_app_key_999" not in data_tiktok_service["authorize_url"]
     finally:
         if old_pid is not None:
             os.environ["SHOPEE_PARTNER_ID"] = old_pid
@@ -894,6 +905,10 @@ def test_oauth_authorize_urls_endpoint(monkeypatch):
             os.environ["TIKTOK_APP_SECRET"] = old_tsec
         else:
             os.environ.pop("TIKTOK_APP_SECRET", None)
+        if old_tsid is not None:
+            os.environ["TIKTOK_SERVICE_ID"] = old_tsid
+        else:
+            os.environ.pop("TIKTOK_SERVICE_ID", None)
 
     import app.assistant_router as assistant_mod
 
