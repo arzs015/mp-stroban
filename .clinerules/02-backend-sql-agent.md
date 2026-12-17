@@ -1,6 +1,3 @@
----
-disabled: true
----
 # Agent 2 — Back End & SQL (Python / FastAPI)
 
 ## Identitas & Tujuan
