@@ -778,6 +778,123 @@ def test_list_reads_and_assistant_endpoints(monkeypatch):
 
     # Assistant tanpa kunci AI: fakta nyata dari DB, proposedActions saja,
     # TIDAK PERNAH mengklaim executed.
+
+def test_oauth_authorize_urls_endpoint(monkeypatch):
+    """Uji endpoint GET /api/v1/oauth/shopee/authorize-url dan /tiktok/authorize-url.
+
+    - Validasi workspace_id wajib & harus ada (404 bila tidak ditemukan).
+    - Menghasilkan URL authorize Shopee dan TikTok yang benar tanpa membocorkan partner_key atau app_secret.
+    """
+    db = TestingSessionLocal()
+    ws = Workspace(name="Authorize WS")
+    db.add(ws)
+    db.commit()
+    db.refresh(ws)
+    ws_id = ws.id
+    
+    # Tambahkan produk SKU agar fakta asisten terisi dengan benar di akhir test
+    store = MarketplaceStore(
+        workspace_id=ws_id,
+        platform="shopee",
+        store_name="Toko Authorize",
+        encrypted_access_token=encrypt_token("access-auth"),
+        encrypted_refresh_token=encrypt_token("refresh-auth"),
+        token_expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+    )
+    db.add(store)
+    db.commit()
+    db.refresh(store)
+    db.add(
+        ProductSKU(
+            store_id=store.id,
+            sku_code="SKU-LOSS-1",
+            product_name="Produk Rugi QA",
+            cogs=Decimal("180000.00"),
+            current_price=Decimal("150000.00"),
+            current_stock=10,
+        )
+    )
+    db.commit()
+    db.close()
+
+    # 1. Tanpa workspace_id -> 422
+    res = client.get("/api/v1/oauth/shopee/authorize-url")
+    assert res.status_code == 422
+
+    res = client.get("/api/v1/oauth/tiktok/authorize-url")
+    assert res.status_code == 422
+
+    # 2. Workspace tidak valid -> 404
+    res = client.get("/api/v1/oauth/shopee/authorize-url", params={"workspace_id": "nonexistent-ws"})
+    assert res.status_code == 404
+
+    res = client.get("/api/v1/oauth/tiktok/authorize-url", params={"workspace_id": "nonexistent-ws"})
+    assert res.status_code == 404
+
+    # 3. Kredensial belum diset -> 503
+    import os
+    old_pid = os.environ.get("SHOPEE_PARTNER_ID")
+    old_pkey = os.environ.get("SHOPEE_PARTNER_KEY")
+    old_tkey = os.environ.get("TIKTOK_APP_KEY")
+    old_tsec = os.environ.get("TIKTOK_APP_SECRET")
+
+    os.environ.pop("SHOPEE_PARTNER_ID", None)
+    os.environ.pop("SHOPEE_PARTNER_KEY", None)
+    os.environ.pop("TIKTOK_APP_KEY", None)
+    os.environ.pop("TIKTOK_APP_SECRET", None)
+
+    try:
+        res = client.get("/api/v1/oauth/shopee/authorize-url", params={"workspace_id": ws_id})
+        assert res.status_code == 503
+
+        res = client.get("/api/v1/oauth/tiktok/authorize-url", params={"workspace_id": ws_id})
+        assert res.status_code == 503
+
+        # 4. Berhasil dengan kredensial terselubung (tanpa membocorkan kunci rahasia)
+        os.environ["SHOPEE_PARTNER_ID"] = "123456"
+        os.environ["SHOPEE_PARTNER_KEY"] = "SECRET_SHOPEE_KEY_MUST_NOT_LEAK"
+        os.environ["SHOPEE_ENV"] = "sandbox"
+        os.environ["TIKTOK_APP_KEY"] = "tt_service_id_999"
+        os.environ["TIKTOK_APP_SECRET"] = "SECRET_TIKTOK_KEY_MUST_NOT_LEAK"
+
+        res_shopee = client.get("/api/v1/oauth/shopee/authorize-url", params={"workspace_id": ws_id})
+        assert res_shopee.status_code == 200
+        data_shopee = res_shopee.json()
+        assert data_shopee["platform"] == "shopee"
+        assert data_shopee["env"] == "sandbox"
+        assert "authorize_url" in data_shopee
+        assert ws_id in data_shopee["authorize_url"]
+        assert "123456" in data_shopee["authorize_url"]
+        assert "SECRET_SHOPEE_KEY_MUST_NOT_LEAK" not in data_shopee["authorize_url"]
+        assert "SECRET_SHOPEE_KEY_MUST_NOT_LEAK" not in str(data_shopee)
+
+        res_tiktok = client.get("/api/v1/oauth/tiktok/authorize-url", params={"workspace_id": ws_id})
+        assert res_tiktok.status_code == 200
+        data_tiktok = res_tiktok.json()
+        assert data_tiktok["platform"] == "tiktok"
+        assert "authorize_url" in data_tiktok
+        assert ws_id in data_tiktok["authorize_url"]
+        assert "tt_service_id_999" in data_tiktok["authorize_url"]
+        assert "SECRET_TIKTOK_KEY_MUST_NOT_LEAK" not in data_tiktok["authorize_url"]
+        assert "SECRET_TIKTOK_KEY_MUST_NOT_LEAK" not in str(data_tiktok)
+    finally:
+        if old_pid is not None:
+            os.environ["SHOPEE_PARTNER_ID"] = old_pid
+        else:
+            os.environ.pop("SHOPEE_PARTNER_ID", None)
+        if old_pkey is not None:
+            os.environ["SHOPEE_PARTNER_KEY"] = old_pkey
+        else:
+            os.environ.pop("SHOPEE_PARTNER_KEY", None)
+        if old_tkey is not None:
+            os.environ["TIKTOK_APP_KEY"] = old_tkey
+        else:
+            os.environ.pop("TIKTOK_APP_KEY", None)
+        if old_tsec is not None:
+            os.environ["TIKTOK_APP_SECRET"] = old_tsec
+        else:
+            os.environ.pop("TIKTOK_APP_SECRET", None)
+
     import app.assistant_router as assistant_mod
 
     monkeypatch.setattr(

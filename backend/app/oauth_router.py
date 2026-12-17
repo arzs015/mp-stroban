@@ -481,7 +481,100 @@ def _refresh_tiktok_token(refresh_token: str) -> Dict[str, Any]:
     return data.get("data") or {}
 
 
-# --- callback endpoints (dipanggil sandbox/produksi marketplace) -------------
+# --- Otorisasi Authorize-URL Endpoints (Stroban) --------------------------
+@router.get("/api/v1/oauth/shopee/authorize-url")
+def get_shopee_authorize_url(
+    workspace_id: str = Query(..., description="ID workspace tujuan otorisasi (wajib)"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Buat URL OAuth resmi Shopee sesuai SHOPEE_ENV (sandbox vs live).
+
+    Menggunakan partner_id, partner_key, redirect_url dari .env, timestamp,
+    dan signature HMAC-SHA256 (waypoint: /api/v2/shop/auth_partner).
+    Parameter state mencakup workspace_id agar callback mengetahui tujuan.
+    """
+    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    if ws is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace with id '{workspace_id}' not found",
+        )
+
+    cfg = _shopee_cfg()
+    if not cfg["partner_id"] or not cfg["partner_key"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
+        )
+
+    redirect_url = (os.getenv("SHOPEE_REDIRECT_URL") or "http://localhost:8000/api/v1/oauth/shopee/callback").strip()
+    waypoint = "/api/v2/shop/auth_partner"
+    timestamp = int(time.time())
+    sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
+    base_url = cfg["base_url"]
+    
+    # Shopee partner authorization URL format
+    import urllib.parse
+    query_params = {
+        "partner_id": cfg["partner_id"],
+        "timestamp": timestamp,
+        "sign": sign,
+        "redirect": redirect_url,
+        "state": workspace_id,
+    }
+    encoded_query = urllib.parse.urlencode(query_params)
+    authorize_url = f"{base_url}{waypoint}?{encoded_query}"
+
+    return {
+        "platform": "shopee",
+        "env": cfg["env"],
+        "authorize_url": authorize_url,
+    }
+
+
+@router.get("/api/v1/oauth/tiktok/authorize-url")
+def get_tiktok_authorize_url(
+    workspace_id: str = Query(..., description="ID workspace tujuan otorisasi (wajib)"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Buat URL OAuth resmi TikTok Shop menggunakan service_id/app_key dari .env.
+
+    Parameter state mencakup workspace_id agar callback mengetahui tujuan.
+    """
+    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    if ws is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Workspace with id '{workspace_id}' not found",
+        )
+
+    cfg = _tiktok_cfg()
+    if not cfg["app_key"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="TikTok credentials not configured (TIKTOK_APP_KEY/TIKTOK_SERVICE_ID)",
+        )
+
+    # TikTok authorize endpoint (service_id or app_key)
+    # Standard TikTok Shop Partner center auth URL: https://services.tiktokshop.com/open/authorize or auth.tiktok-shops.com
+    tiktok_auth_host = (os.getenv("TIKTOK_AUTH_HOST") or "https://services.tiktokshop.com").strip().rstrip("/")
+    redirect_url = (os.getenv("TIKTOK_REDIRECT_URL") or "http://localhost:8000/api/v1/oauth/tiktok/callback").strip()
+
+    import urllib.parse
+    query_params = {
+        "service_id": cfg["app_key"],
+        "state": workspace_id,
+    }
+    if redirect_url:
+        query_params["redirect_uri"] = redirect_url
+
+    authorize_url = f"{tiktok_auth_host}/open/authorize?{urllib.parse.urlencode(query_params)}"
+
+    return {
+        "platform": "tiktok",
+        "authorize_url": authorize_url,
+    }
+
 @router.get("/api/v1/oauth/shopee/callback")
 def shopee_oauth_callback(
     code: str = Query(..., description="Kode otorisasi dari sandbox Shopee (bukan password)"),

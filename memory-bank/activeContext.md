@@ -1,3 +1,36 @@
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (atau QA & TESTER)
+- **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
+- **Selesai Dikerjakan**:
+  - Menambahkan tombol auth untuk menghubungkan akun baru Shopee dan TikTok Shop pada komponen Status Koneksi OAuth Toko (`StoreConnections`) di `frontend/stroban-ui` dengan branding **Stroban**:
+    - Menambahkan helper API di `frontend/stroban-ui/src/lib/api.ts` untuk mengambil URL otorisasi (`getShopeeAuthorizeUrl` & `getTiktokAuthorizeUrl`) dari endpoint `GET /api/v1/oauth/shopee/authorize-url` dan `GET /api/v1/oauth/tiktok/authorize-url`.
+    - Menambahkan 2 tombol rapi di header kartu "Status Koneksi OAuth Toko": `+ Tambah Toko Shopee` dan `+ Tambah Toko TikTok`.
+    - Menerapkan penanganan interaksi klik: loading state, pemanggilan API authorize-url, pengalihan browser ke `authorize_url` (`window.location.href = authorize_url`), serta toast error yang jelas apabila konfigurasi env belum lengkap atau backend offline.
+    - Menambahkan label i18n untuk 3 bahasa (`id`, `en`, `zh`) yang konsisten dengan brand "Stroban".
+    - Verifikasi build sukses tanpa error dengan `npx tsc --noEmit` dan `npm run build` di `frontend/stroban-ui`.
+- **Kontrak Aktif**:
+  - Tombol auth OAuth di UI Status Koneksi OAuth Toko (`StoreConnections`) terhubung ke endpoint backend `GET /api/v1/oauth/shopee/authorize-url` dan `GET /api/v1/oauth/tiktok/authorize-url`.
+- **Tugas Berikutnya**:
+  - 1. Menjalankan pengujian integrasi akhir oleh QA & TESTER.
+- **Risiko / Approval Gate**:
+  - Pengalihan ke URL otorisasi resmi partner API dilakukan setelah parameter `workspace_id` terverifikasi; tidak ada password penjual yang disimpan di frontend maupun backend.
+
+
+- **Selesai Dikerjakan**:
+  - Menambahkan endpoint pembuat URL otorisasi OAuth resmi (multi-akun) di backend FastAPI dengan branding **Stroban**:
+    - `GET /api/v1/oauth/shopee/authorize-url?workspace_id=...` (menghasilkan URL otorisasi partner Shopee aman berdasarkan `SHOPEE_ENV` sandbox/production, `partner_id`, signature HMAC-SHA256, dan parameter `state` terikat ke `workspace_id`).
+    - `GET /api/v1/oauth/tiktok/authorize-url?workspace_id=...` (menghasilkan URL otorisasi TikTok Shop menggunakan `service_id` dari env dan parameter `state` terikat ke `workspace_id`).
+  - Validasi ketat `workspace_id` wajib dan penanganan 404/503 yang jujur tanpa membocorkan kunci rahasia (`partner_key` / `app_secret`).
+  - Menambahkan unit test komprehensif di `backend/tests/test_sprint4_routers.py` dan menjalankan pytest hingga seluruh test lulus (**87 passed**).
+- **Kontrak Aktif**:
+  - Endpoint otorisasi OAuth: `GET /api/v1/oauth/shopee/authorize-url` dan `GET /api/v1/oauth/tiktok/authorize-url`.
+- **Tugas Berikutnya**:
+  - 1. Menyiapkan rilis penuh fitur otorisasi OAuth multi-akun dan manajemen HPP.
+- **Risiko / Approval Gate**:
+  - Kredensial rahasia (`partner_key`, `app_secret`) hanya dibaca dari env dan tidak pernah dicatat ke log maupun dikembalikan ke respons API.
+
+
 - **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
 - **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
 - **Selesai Dikerjakan**:
