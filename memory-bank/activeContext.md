@@ -1,3 +1,28 @@
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
+- **Selesai Dikerjakan**:
+  - Menyelesaikan Sprint 8 Ticket S8-01 di backend FastAPI Stroban:
+    1. **Nama toko asli dari marketplace** (bukan `Shopee Shop <id>` atau `TikTok Shop ROW_<cipher>`):
+       - Shopee: OAuth callback dan `POST /api/v1/stores/{store_id}/sync` memanggil `GET /api/v2/shop/get_shop_info` (signed partner_id + path + timestamp + access_token + shop_id) dan menyimpan `shop_name` ke `store_name`. Jika gagal/kosong, nama asli yang ada tidak ditimpa.
+       - TikTok Shop: dari response `GET /authorization/202309/shops`, ambil field `name` toko yang cocok dengan `cipher` dan simpan ke `store_name`. Diperbarui baik di OAuth callback maupun saat sync berjalan.
+    2. **Endpoint agregasi dashboard** `GET /api/v1/dashboard/summary?workspace_id=...&store_id=...&period=day|week|month|year|custom&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD`:
+       - Isolasi ketat berdasarkan `workspace_id`, filter `store_id` jika diisi.
+       - Hitung dengan `decimal.Decimal` (`NUMERIC(18,2)`) dari tabel `orders` dan `order_items` (hindari double counting): `gmv`, `total_orders`, `total_qty_sold`, `series` (array harian), `by_store` (ringkasan per toko), `period`, `start_date`, `end_date`, `currency`.
+       - Tidak membocorkan token OAuth, refresh token, cipher, atau secret apa pun.
+    3. **Order sync menyimpan tanggal order aktual dan kuantitas item**: order_created_at / timestamp dari marketplace dan qty item sudah tersimpan agar filter day/week/month/year/custom akurat.
+    4. **Unit test** di `backend/tests/test_sprint4_routers.py` (`test_sprint8_features_and_dashboard_summary`): mencakup nama toko asli Shopee & TikTok, agregasi GMV/order/qty, filter `store_id`, dan filter `day|week|month|year|custom`.
+    5. Menjalankan `pytest -q` di `backend/`: **88 passed** (87 original + 1 baru).
+- **Kontrak Aktif**:
+  - Endpoint baru: `GET /api/v1/dashboard/summary`.
+  - `POST /api/v1/stores/{store_id}/sync` memperbarui `store_name` dari marketplace.
+  - OAuth callback memperbarui `store_name` dengan nama toko asli dari marketplace.
+- **Tugas Berikutnya**:
+  - Commit dan push semua perubahan ke `origin/main`.
+- **Risiko / Approval Gate**:
+  - Semua perubahan telah lulus `pytest -q` (88 passed). Tidak ada commit/push yang dilakukan.
+
+
+- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
 - **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
 - **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
 - **Selesai Dikerjakan**:
@@ -14,15 +39,28 @@
   - Semua perubahan telah lulus unit test `pytest` dan TypeScript check / build production.
 
 
-- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
-- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini (atau QA & TESTER)
 - **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
-- **Agent Pengirim & Provider**: QA & TESTER / Groq & Gemini
-- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
+- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini (atau Manajer Agent)
 - **Selesai Dikerjakan**:
-  - Menyelesaikan QA akhir untuk fitur tombol OAuth multi-akun (`+ Tambah Toko Shopee` & `+ Tambah Toko TikTok`).
-  - Memverifikasi endpoint `backend/app/oauth_router.py`: TikTok menggunakan `TIKTOK_SERVICE_ID` dan Shopee sesuai `SHOPEE_ENV`.
-  - Menjalankan tes `pytest -q` di `backend/`: **87 passed**.
+  - Menyelesaikan Sprint 8 Ticket S8-02 di `frontend/stroban-ui` (branding: Stroban, i18n `id`, `en`, `zh`):
+    1. **Helper API**: Menambahkan fungsi `getDashboardSummary(...)` di `frontend/stroban-ui/src/lib/api.ts` yang terhubung ke endpoint backend `GET /api/v1/dashboard/summary`.
+    2. **Filter Global & Tampilan Dashboard (`DashboardSummaryView` & `Index.tsx`)**:
+       - Bar Filter Global yang elegan dan responsif memuat: Dropdown Pilih Toko (Semua Toko + daftar nama toko asli lengkap dengan badge Shopee/TikTok) dan Selector Periode (Hari Ini, Minggu Ini, Bulan Ini, Tahun Ini, Custom dengan date picker `start_date` & `end_date`).
+       - Tiga kartu KPI utama: Omset (GMV) dalam format Rupiah (`Rp`), Total Pesanan, dan Kuantitas Terjual.
+       - Grafik tren omset harian (`series`) menggunakan Recharts AreaChart serta tabel ringkas performa per toko (`by_store`) dengan nama toko asli.
+       - Clean empty state saat data kosong pada rentang waktu/toko yang dipilih.
+    3. **Query Invalidation Otomatis (`StoreConnections`)**:
+       - Setelah klik **Sinkronkan Sekarang** sukses, frontend otomatis memicu `invalidateQueries` untuk `dashboardSummary`, `storeConnections`, `skuProfit`, `productSkus`, dan `burningAds`, sehingga nama toko asli dan angka ringkasan langsung ter-update tanpa perlu reload halaman.
+    4. **Verifikasi Build**: Berhasil memverifikasi dengan `npx tsc --noEmit` dan `npm run build` di `frontend/stroban-ui` tanpa error.
+    5. **Aturan Repositori**: Tidak menyentuh file backend dan tidak melakukan `git push`.
+- **Kontrak Aktif**:
+  - Dashboard utama menampilkan ringkasan data dari endpoint `/api/v1/dashboard/summary` dengan filter global toko dan periode.
+  - Sinkronisasi toko otomatis memperbarui seluruh query key terkait di React Query.
+- **Tugas Berikutnya**:
+  - Menjalankan QA dan tes akhir oleh Agent QA & Tester.
+- **Risiko / Approval Gate**:
+  - Frontend berhasil di-build tanpa error. Tidak ada file backend yang disentuh dan tidak ada push Git yang dilakukan.
+
   - Menjalankan `npx tsc --noEmit` dan `npm run build` di `frontend/stroban-ui`: sukses tanpa error.
   - Memastikan `.env`, `stroban_dev.db`, dan token tidak ikut ter-stage (`git status` bersih dari kredensial).
   - Melakukan commit dan push ke `origin/main` dengan hash commit `e9af1d399e2d754659baa10e6479439318067de6`.

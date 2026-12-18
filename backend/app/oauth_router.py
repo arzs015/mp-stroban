@@ -144,6 +144,15 @@ def _shopee_sign(partner_id: str, partner_key: str, waypoint: str, timestamp: in
     return hmac.new(partner_key.encode(), base, hashlib.sha256).hexdigest()
 
 
+def _shopee_shop_sign(partner_id: str, partner_key: str, waypoint: str, timestamp: int, access_token: str, shop_id: int) -> str:
+    """Sign shop-level Shopee Partner API v2 (HMAC-SHA256).
+    
+    base = partner_id + waypoint + timestamp + access_token + shop_id
+    """
+    base = f"{partner_id}{waypoint}{timestamp}{access_token}{shop_id}".encode()
+    return hmac.new(str(partner_key).encode(), base, hashlib.sha256).hexdigest()
+
+
 def _store_oauth_tokens(
     db: Session,
     *,
@@ -156,16 +165,20 @@ def _store_oauth_tokens(
 ) -> MarketplaceStore:
     """Simpan token TERENKRIPSI; update baris lama bila ditemukan, selain itu buat baru.
 
-    Pencocokan update: (workspace_id bila diberikan, platform, store_name).
+    Pencocokan update: (workspace_id bila diberikan, platform, store_name atau toko pertama platform tersebut di workspace).
     Skema tidak memiliki kolom password — password penjual memang tidak disimpan.
     """
     query = db.query(MarketplaceStore).filter(
         MarketplaceStore.platform == platform,
-        MarketplaceStore.store_name == store_name,
     )
     if workspace_id:
         query = query.filter(MarketplaceStore.workspace_id == workspace_id)
-    store = query.first()
+    
+    # Coba cari berdasarkan store_name yang persis sama
+    store = query.filter(MarketplaceStore.store_name == store_name).first()
+    if store is None:
+        # Atau ambil toko pertama di workspace dengan platform yang sama (untuk memperbarui nama toko lama atau placeholder)
+        store = query.first()
 
     if store is None:
         if not workspace_id:
@@ -186,6 +199,7 @@ def _store_oauth_tokens(
         )
         db.add(store)
     else:
+        store.store_name = store_name
         store.encrypted_access_token = encrypt_token(access_token)
         store.encrypted_refresh_token = encrypt_token(refresh_token or "")
         store.token_expires_at = expires_at
@@ -608,11 +622,32 @@ def shopee_oauth_callback(
     expire_in = int(token_data.get("expire_in") or 14400)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_in)
 
+    cfg = _shopee_cfg()
+    # Ambil nama toko asli dari Shopee (GET /api/v2/shop/get_shop_info)
+    shop_name = f"Shopee Shop {shop_id}"
+    try:
+        waypoint_info = "/api/v2/shop/get_shop_info"
+        timestamp_info = int(time.time())
+        sign_info = _shopee_shop_sign(cfg["partner_id"], cfg["partner_key"], waypoint_info, timestamp_info, access_token, shop_id)
+        url_info = f"{cfg['base_url']}{waypoint_info}"
+        params_info = {"partner_id": cfg["partner_id"], "timestamp": timestamp_info, "access_token": access_token, "shop_id": shop_id, "sign": sign_info}
+        with httpx.Client(timeout=10.0) as info_client:
+            info_resp = info_client.get(url_info, params=params_info)
+            if info_resp.status_code == 200:
+                info_data = info_resp.json()
+                fetched_shop_name = (info_data.get("response") or {}).get("shop_name") or info_data.get("shop_name")
+                if not fetched_shop_name and isinstance(info_data.get("response"), dict):
+                    fetched_shop_name = info_data.get("response").get("name")
+                if fetched_shop_name:
+                    shop_name = str(fetched_shop_name).strip()[:255]
+    except Exception:
+        pass
+
     store = _store_oauth_tokens(
         db,
         workspace_id=workspace_id,
         platform="shopee",
-        store_name=f"Shopee Shop {shop_id}",
+        store_name=shop_name,
         access_token=access_token,
         refresh_token=refresh_token,
         expires_at=expires_at,
@@ -652,6 +687,24 @@ def tiktok_oauth_callback(
     expires_at = _tiktok_expires_at(token_data)
     shop_cipher = str(token_data.get("shop_cipher") or "")
     store_name = f"TikTok Shop {shop_cipher}" if shop_cipher else "TikTok Shop"
+    if access_token:
+        try:
+            from .sync_router import _get_tiktok_shops
+            shops_resp = _get_tiktok_shops(access_token)
+            for shop in (shops_resp.get("shops") or []):
+                if not isinstance(shop, dict):
+                    continue
+                c = str(shop.get("cipher") or shop.get("shop_cipher") or "").strip()
+                n = str(shop.get("name") or shop.get("shop_name") or shop.get("seller_name") or "").strip()
+                if shop_cipher and c == shop_cipher and n:
+                    store_name = n[:255]
+                    break
+                elif not shop_cipher and c and n:
+                    shop_cipher = c
+                    store_name = n[:255]
+                    break
+        except Exception:
+            pass
 
     if workspace_id is not None:
         existing_store = (

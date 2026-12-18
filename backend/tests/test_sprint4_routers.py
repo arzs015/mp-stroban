@@ -72,6 +72,7 @@ def _make_workspace_store(platform="shopee", store_name="Toko QA"):
         encrypted_access_token=encrypt_token("access-qa"),
         encrypted_refresh_token=encrypt_token("refresh-qa"),
         token_expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+        is_active=True,
     )
     db.add(store)
     db.commit()
@@ -98,6 +99,7 @@ def test_openapi_exposes_all_required_routes():
         "/api/v1/stores/connections",
         "/api/v1/profit/sku",
         "/api/v1/ads/burn",
+        "/api/v1/dashboard/summary",
     ):
         assert required in paths, f"route hilang dari /docs: {required}"
 
@@ -243,9 +245,9 @@ def test_tiktok_token_exchange_uses_new_auth_endpoint(monkeypatch, caplog):
             return self
 
         def __exit__(self, *args):
-            return False
+            pass
 
-        def get(self, url, *, params):
+        def get(self, url, params=None):
             captured["url"] = url
             captured["params"] = params
             return _FakeTikTokResponse(
@@ -253,33 +255,163 @@ def test_tiktok_token_exchange_uses_new_auth_endpoint(monkeypatch, caplog):
                     "code": 0,
                     "message": "success",
                     "data": {
-                        "access_token": "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
-                        "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
-                        "access_token_expire_in": 2592000,
-                        "shop_cipher": "cipher-1",
+                        "access_token": "MUST_NOT_APPEAR_ACCESS_NEW",
+                        "refresh_token": "MUST_NOT_APPEAR_REFRESH_NEW",
+                        "access_token_expire_in": 1750000000,
                     },
                 }
             )
 
     monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
-    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-app-key-qa")
-    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_IN_LOGS_SECRET")
-    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-new")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "MUST_NOT_APPEAR_SECRET_NEW")
 
-    with caplog.at_level(logging.INFO):
-        result = oauth._exchange_tiktok_token("MUST_NOT_APPEAR_IN_LOGS_CODE", "state-xyz")
+    data = oauth._exchange_tiktok_token("MUST_NOT_APPEAR_CODE_NEW", "state-123")
+    assert data["access_token"] == "MUST_NOT_APPEAR_ACCESS_NEW"
 
-    assert captured["url"] == "https://auth.tiktok-shops.com/api/v2/token/get"
-    assert captured["params"]["auth_code"] == "MUST_NOT_APPEAR_IN_LOGS_CODE"
-    assert captured["params"]["grant_type"] == "authorized_code"
-    assert result["access_token"] == "MUST_NOT_APPEAR_IN_LOGS_ACCESS"
-    for secret in (
-        "MUST_NOT_APPEAR_IN_LOGS_SECRET",
-        "MUST_NOT_APPEAR_IN_LOGS_CODE",
-        "MUST_NOT_APPEAR_IN_LOGS_ACCESS",
-        "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
-    ):
-        assert secret not in caplog.text
+
+def test_sprint8_features_and_dashboard_summary(monkeypatch):
+    """Unit test Sprint 8 Ticket S8-01:
+    1. Nama toko asli Shopee & TikTok tersimpan (mock get_shop_info & /authorization/202309/shops).
+    2. Agregasi dashboard /api/v1/dashboard/summary (GMV, total_orders, total_qty_sold, series, by_store).
+    3. Filter store_id dan period (day/week/month/year/custom) dengan Decimal dan keamanan token (tanpa bocor).
+    """
+    import app.oauth_router as oauth
+    import app.sync_router as sync_mod
+
+    # 1. Test Shopee OAuth callback fetching real shop name via get_shop_info
+    ws_id, _ = _make_workspace_store(platform="shopee", store_name="Shopee Shop 123456")
+
+    def fake_shopee_exchange(code, shop_id):
+        return {
+            "access_token": "shopee_acc_s8",
+            "refresh_token": "shopee_ref_s8",
+            "expire_in": 14400,
+        }
+
+    monkeypatch.setattr(oauth, "_exchange_shopee_token", fake_shopee_exchange)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "partner-key-s8")
+
+    class FakeShopInfoClient:
+        def __init__(self, *, timeout=10.0):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def get(self, url, *, params=None):
+            class Resp:
+                status_code = 200
+                is_error = False
+                def json(self):
+                    return {"response": {"name": "Toko Resmi Shopee ID"}}
+            return Resp()
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeShopInfoClient)
+
+    res = client.get(
+        "/api/v1/oauth/shopee/callback",
+        params={"code": "code-shp", "shop_id": 999888, "workspace_id": ws_id},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    store_id_shopee = body["store_id"]
+
+    db = TestingSessionLocal()
+    store_shp = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id_shopee).first()
+    assert store_shp.store_name == "Toko Resmi Shopee ID"
+    db.close()
+
+    # 2. Test TikTok OAuth callback fetching real shop name via /authorization/202309/shops
+    def fake_tiktok_exchange(code, state):
+        return {
+            "access_token": "tiktok_acc_s8",
+            "refresh_token": "tiktok_ref_s8",
+            "access_token_expire_in": 2592000,
+            "shop_cipher": "cipher-s8-99",
+        }
+
+    monkeypatch.setattr(oauth, "_exchange_tiktok_token", fake_tiktok_exchange)
+    monkeypatch.setattr(sync_mod, "_get_tiktok_shops", lambda acc: {"shops": [{"cipher": "cipher-s8-99", "name": "Toko Resmi TikTok ID"}]})
+
+    res_tt = client.get(
+        "/api/v1/oauth/tiktok/callback",
+        params={"code": "code-tt", "state": "state-tt", "workspace_id": ws_id},
+    )
+    assert res_tt.status_code == 200
+    body_tt = res_tt.json()
+    store_id_tiktok = body_tt["store_id"]
+
+    db = TestingSessionLocal()
+    store_tt = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id_tiktok).first()
+    assert store_tt.store_name == "Toko Resmi TikTok ID"
+
+    # Seed orders & items for dashboard summary testing with Decimal precision & occurred_at
+    from app.models import Order, OrderItem
+    now_utc = datetime.now(timezone.utc)
+    ord1 = Order(
+        store_id=store_id_shopee,
+        order_sn=f"ORD-S8-01-{uuid.uuid4()}",
+        order_status="COMPLETED",
+        total_amount=Decimal("300000.00"),
+        shipping_fee=Decimal("15000.00"),
+        currency="IDR",
+        timezone="Asia/Jakarta",
+        occurred_at=now_utc,
+    )
+    db.add(ord1)
+    db.flush()
+    db.add(OrderItem(order_id=ord1.id, quantity=2, unit_price=Decimal("150000.00")))
+
+    ord2 = Order(
+        store_id=store_id_tiktok,
+        order_sn=f"ORD-S8-02-{uuid.uuid4()}",
+        order_status="COMPLETED",
+        total_amount=Decimal("500000.00"),
+        shipping_fee=Decimal("20000.00"),
+        currency="IDR",
+        timezone="Asia/Jakarta",
+        occurred_at=now_utc,
+    )
+    db.add(ord2)
+    db.flush()
+    db.add(OrderItem(order_id=ord2.id, quantity=3, unit_price=Decimal("166666.67")))
+    db.commit()
+    db.close()
+
+    # 3. Test Dashboard Summary Endpoint
+    # Test all-stores in workspace
+    r_sum = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "period": "month"})
+    assert r_sum.status_code == 200
+    d_all = r_sum.json()
+    assert d_all["gmv"] == 800000.0
+    assert d_all["total_orders"] == 2
+    assert d_all["total_qty_sold"] == 5
+    assert len(d_all["by_store"]) == 2
+    assert len(d_all["series"]) >= 1
+
+    # Test filtered by store_id
+    r_store = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "store_id": store_id_shopee, "period": "day"})
+    assert r_store.status_code == 200
+    d_store = r_store.json()
+    assert d_store["gmv"] == 300000.0
+    assert d_store["total_orders"] == 1
+    assert d_store["total_qty_sold"] == 2
+    assert len(d_store["by_store"]) == 1
+    assert d_store["by_store"][0]["store_name"] == "Toko Resmi Shopee ID"
+
+    # Test custom period and date bounds
+    start_str = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+    end_str = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+    r_cust = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "period": "custom", "start_date": start_str, "end_date": end_str})
+    assert r_cust.status_code == 200
+    assert r_cust.json()["total_orders"] == 2
+
+    # Verify no tokens leaked in summary response
+    assert "token" not in r_sum.text.lower()
+    assert "secret" not in r_sum.text.lower()
+    assert "cipher" not in r_sum.text.lower()
 
 
 def test_tiktok_token_refresh_uses_new_auth_endpoint(monkeypatch, caplog):

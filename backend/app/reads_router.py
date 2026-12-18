@@ -6,20 +6,23 @@
   app.profit.calculate_sku_net_profit (Decimal).
 - Tidak ada kolom token OAuth yang terekspos di respons mana pun di sini.
 """
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from .database import get_db
 from .models import (
     AdCampaignDaily,
     MarketplaceStore,
+    Order,
     OrderItem,
     ProductSKU,
     ReturnRefund,
     SettlementFeeLine,
+    Workspace,
 )
 from .profit import calculate_sku_net_profit
 
@@ -140,6 +143,143 @@ def sku_profit(
         for sku in db.query(ProductSKU).filter(ProductSKU.store_id == store.id).all():
             out.append(_sku_profit_row(db, sku, store))
     return out
+
+
+@router.get("/api/v1/dashboard/summary")
+def dashboard_summary(
+    workspace_id: str = Query(..., description="ID workspace wajib"),
+    store_id: Optional[str] = Query(None, description="Filter store ID opsional"),
+    period: str = Query("month", description="day|week|month|year|custom"),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Endpoint agregasi dashboard: GMV, total orders, total qty sold, series, by_store (Decimal NUMERIC(18,2))."""
+    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    if ws is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Workspace '{workspace_id}' not found")
+
+    stores = _stores_query(db, workspace_id, store_id)
+    store_ids = [s.id for s in stores]
+    store_map = {s.id: s for s in stores}
+
+    now = datetime.now(timezone.utc)
+    p = (period or "month").strip().lower()
+    
+    parsed_start: Optional[datetime] = None
+    parsed_end: Optional[datetime] = None
+
+    if start_date:
+        try:
+            parsed_start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    if end_date:
+        try:
+            parsed_end = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+        except ValueError:
+            pass
+
+    if not parsed_start or not parsed_end:
+        if p == "day":
+            parsed_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now
+        elif p == "week":
+            parsed_start = (now - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now
+        elif p == "year":
+            parsed_start = (now - timedelta(days=365)).replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now
+        elif p == "custom" and parsed_start and not parsed_end:
+            parsed_end = now
+        elif p == "custom" and parsed_end and not parsed_start:
+            parsed_start = parsed_end - timedelta(days=30)
+        else:
+            parsed_start = (now - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now
+
+    if parsed_start and not parsed_end:
+        parsed_end = now
+    if parsed_end and not parsed_start:
+        parsed_start = parsed_end - timedelta(days=30)
+
+    orders_query = db.query(Order)
+    if store_ids:
+        orders_query = orders_query.filter(Order.store_id.in_(store_ids))
+    else:
+        orders_query = orders_query.filter(False)
+
+    if parsed_start:
+        orders_query = orders_query.filter(Order.occurred_at >= parsed_start)
+    if parsed_end:
+        orders_query = orders_query.filter(Order.occurred_at <= parsed_end)
+
+    orders = orders_query.all()
+    order_ids = [o.id for o in orders]
+
+    items = []
+    if order_ids:
+        items = db.query(OrderItem).filter(OrderItem.order_id.in_(order_ids)).all()
+
+    qty_by_order: Dict[str, int] = {}
+    for it in items:
+        oid = str(it.order_id)
+        qty_by_order[oid] = qty_by_order.get(oid, 0) + max(int(it.quantity or 0), 1)
+
+    total_gmv = Decimal("0.00")
+    total_orders_count = len(orders)
+    total_qty_sold = 0
+
+    store_stats: Dict[str, Dict[str, Any]] = {
+        sid: {
+            "store_id": sid,
+            "store_name": store_map[sid].store_name,
+            "platform": store_map[sid].platform,
+            "gmv": Decimal("0.00"),
+            "total_orders": 0,
+            "total_qty_sold": 0,
+        }
+        for sid in store_ids
+    }
+
+    series_map: Dict[str, Dict[str, Any]] = {}
+
+    for o in orders:
+        amt = Decimal(str(o.total_amount or 0))
+        total_gmv += amt
+        oid = str(o.id)
+        q = qty_by_order.get(oid, 1)
+        total_qty_sold += q
+
+        sid = str(o.store_id)
+        if sid in store_stats:
+            store_stats[sid]["gmv"] += amt
+            store_stats[sid]["total_orders"] += 1
+            store_stats[sid]["total_qty_sold"] += q
+
+        occurred = o.occurred_at
+        day_key = occurred.strftime("%Y-%m-%d") if occurred else now.strftime("%Y-%m-%d")
+
+        if day_key not in series_map:
+            series_map[day_key] = {"date": day_key, "gmv": Decimal("0.00"), "total_orders": 0, "total_qty_sold": 0}
+        series_map[day_key]["gmv"] += amt
+        series_map[day_key]["total_orders"] += 1
+        series_map[day_key]["total_qty_sold"] += q
+
+    sorted_series = [{"date": k, "gmv": _num(v["gmv"]), "total_orders": v["total_orders"], "total_qty_sold": v["total_qty_sold"]} for k, v in sorted(series_map.items())]
+    by_store_list = [{"store_id": v["store_id"], "store_name": v["store_name"], "platform": v["platform"], "gmv": _num(v["gmv"]), "total_orders": v["total_orders"], "total_qty_sold": v["total_qty_sold"]} for v in store_stats.values()]
+
+    return {
+        "gmv": _num(total_gmv),
+        "total_orders": total_orders_count,
+        "total_qty_sold": total_qty_sold,
+        "series": sorted_series,
+        "by_store": by_store_list,
+        "period": p,
+        "start_date": parsed_start.strftime("%Y-%m-%d") if parsed_start else "",
+        "end_date": parsed_end.strftime("%Y-%m-%d") if parsed_end else "",
+        "currency": "IDR",
+    }
 
 
 @router.get("/api/v1/ads/burn")

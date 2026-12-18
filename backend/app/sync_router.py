@@ -728,6 +728,41 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
                 detail="token refresh failed; reconnect via OAuth",
             ) from None
 
+    # Update store_name with real shop name from marketplace during sync
+    try:
+        if platform == "shopee":
+            shop_id = _extract_shop_id(store)
+            if shop_id:
+                cfg = _shopee_cfg()
+                waypoint_info = "/api/v2/shop/get_shop_info"
+                timestamp_info = int(time.time())
+                sign_info = _shopee_shop_sign(cfg["partner_id"], cfg["partner_key"], waypoint_info, timestamp_info, access_token, shop_id)
+                url_info = f"{cfg['base_url']}{waypoint_info}"
+                params_info = {"partner_id": cfg["partner_id"], "timestamp": timestamp_info, "access_token": access_token, "shop_id": shop_id, "sign": sign_info}
+                with httpx.Client(timeout=10.0) as info_client:
+                    info_resp = info_client.get(url_info, params=params_info)
+                    if info_resp.status_code == 200:
+                        info_data = info_resp.json()
+                        fetched_shop_name = (info_data.get("response") or {}).get("shop_name") or info_data.get("shop_name")
+                        if not fetched_shop_name and isinstance(info_data.get("response"), dict):
+                            fetched_shop_name = info_data.get("response").get("name")
+                        if fetched_shop_name:
+                            store.store_name = str(fetched_shop_name).strip()[:255]
+        elif platform == "tiktok":
+            cipher = _extract_shop_cipher(store)
+            if cipher:
+                shops_data = _get_tiktok_shops(access_token)
+                for shop in (shops_data.get("shops") or []):
+                    if not isinstance(shop, dict):
+                        continue
+                    c = str(shop.get("cipher") or shop.get("shop_cipher") or "").strip()
+                    n = str(shop.get("name") or shop.get("shop_name") or shop.get("seller_name") or "").strip()
+                    if c == cipher and n:
+                        store.store_name = n[:255]
+                        break
+    except Exception:
+        pass
+
     fetched = (_fetch_shopee(store, access_token) if platform == "shopee"
                else _fetch_tiktok(store, access_token))
     access_token = ""  # lepas referensi plaintext secepat mungkin
