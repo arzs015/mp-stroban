@@ -38,6 +38,7 @@ class MarketplaceStore(Base):
     workspace_id = Column(PGUUID, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
     platform = Column(String(50), nullable=False)
     store_name = Column(String(255), nullable=False)
+    shop_id = Column(Integer, nullable=True)
     encrypted_access_token = Column(Text, nullable=False)
     encrypted_refresh_token = Column(Text, nullable=False)
     token_expires_at = Column(DateTime(timezone=True), nullable=False)

@@ -1,6 +1,28 @@
 - **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
 - **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
 - **Selesai Dikerjakan**:
+  - Memperbaiki penanganan `shop_id` Shopee pada OAuth callback dan endpoint sync:
+    1. **Model `MarketplaceStore`**: Menambahkan kolom permanen `shop_id = Column(Integer, nullable=True)`.
+    2. **OAuth Callback Shopee (`backend/app/oauth_router.py`)**: `_store_oauth_tokens` kini menerima `shop_id` dan menyimpannya secara eksplisit ke kolom permanen `shop_id` pada tabel `marketplace_stores`.
+    3. **Sync Router (`backend/app/sync_router.py`)**: `_extract_shop_id` membaca `shop_id` langsung dari kolom permanen `store.shop_id`. Jika kosong (baris lama), mengambil ID dari suffix `store_name` ("Shopee Shop <id>") dan langsung menyimpannya balik ke kolom `store.shop_id`.
+    4. **Database Migration & Backfill**: Menambahkan kolom `shop_id` pada database SQLite dev `backend/stroban_dev.db` dan melakukan backfill `shop_id = 1573685361` untuk toko `f1adb4a2-9310-4587-9103-843bb392d8a6` dengan aman tanpa merusak token OAuth.
+    5. **Unit Test Pytest**: Menambahkan pengujian di `backend/tests/test_sprint4_routers.py` yang memverifikasi bahwa toko Shopee dengan nama toko asli (mis. "Toko Resmi ABC") tetap berhasil sinkronisasi dan token refresh karena membaca dari kolom permanen `shop_id` yang terpisah.
+  - Menjalankan `pytest -q`: **88 passed**.
+  - Melakukan commit dan push ke `origin/main` dengan pesan: `fix(shopee): persist shop_id on marketplace_stores to prevent 409 sync errors with real store names`.
+  - Memastikan file sensitif (`.env`), database dev (`backend/stroban_dev.db`, `test_db_tmp.db`), dan kredensial tidak ikut ter-stage.
+- **Kontrak Aktif**:
+  - Kolom `shop_id` pada tabel `marketplace_stores` menyimpan shop ID permanen marketplace Shopee.
+  - Fungsi `_extract_shop_id` memprioritaskan kolom `store.shop_id`, mencegah error 409 saat sinkronisasi toko Shopee dengan nama toko asli.
+- **Tugas Berikutnya**:
+  - Melanjutkan iterasi berikutnya bersama Manajer Agent untuk verifikasi operasional dan monitoring sync toko riil.
+- **Risiko / Approval Gate**:
+  - Seluruh 88 unit test lulus tanpa regresi. Database dev dan kredensial tetap aman di lokal dan tidak terunggah ke repositori.
+
+
+
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
+- **Selesai Dikerjakan**:
   - Menyelesaikan Sprint 8 Ticket S8-01 di backend FastAPI Stroban:
     1. **Nama toko asli dari marketplace** (bukan `Shopee Shop <id>` atau `TikTok Shop ROW_<cipher>`):
        - Shopee: OAuth callback dan `POST /api/v1/stores/{store_id}/sync` memanggil `GET /api/v2/shop/get_shop_info` (signed partner_id + path + timestamp + access_token + shop_id) dan menyimpan `shop_name` ke `store_name`. Jika gagal/kosong, nama asli yang ada tidak ditimpa.

@@ -162,6 +162,7 @@ def _store_oauth_tokens(
     access_token: str,
     refresh_token: str,
     expires_at: datetime,
+    shop_id: Optional[int] = None,
 ) -> MarketplaceStore:
     """Simpan token TERENKRIPSI; update baris lama bila ditemukan, selain itu buat baru.
 
@@ -174,8 +175,14 @@ def _store_oauth_tokens(
     if workspace_id:
         query = query.filter(MarketplaceStore.workspace_id == workspace_id)
     
-    # Coba cari berdasarkan store_name yang persis sama
-    store = query.filter(MarketplaceStore.store_name == store_name).first()
+    # Coba cari berdasarkan shop_id jika ada
+    store = None
+    if shop_id is not None and platform == "shopee":
+        store = query.filter(MarketplaceStore.shop_id == shop_id).first()
+
+    if store is None:
+        # Coba cari berdasarkan store_name yang persis sama
+        store = query.filter(MarketplaceStore.store_name == store_name).first()
     if store is None:
         # Atau ambil toko pertama di workspace dengan platform yang sama (untuk memperbarui nama toko lama atau placeholder)
         store = query.first()
@@ -192,6 +199,7 @@ def _store_oauth_tokens(
             workspace_id=workspace_id,
             platform=platform,
             store_name=store_name,
+            shop_id=shop_id,
             encrypted_access_token=encrypt_token(access_token),
             encrypted_refresh_token=encrypt_token(refresh_token or ""),
             token_expires_at=expires_at,
@@ -200,6 +208,8 @@ def _store_oauth_tokens(
         db.add(store)
     else:
         store.store_name = store_name
+        if shop_id is not None:
+            store.shop_id = shop_id
         store.encrypted_access_token = encrypt_token(access_token)
         store.encrypted_refresh_token = encrypt_token(refresh_token or "")
         store.token_expires_at = expires_at
@@ -651,6 +661,7 @@ def shopee_oauth_callback(
         access_token=access_token,
         refresh_token=refresh_token,
         expires_at=expires_at,
+        shop_id=shop_id,
     )
     _audit(
         db,

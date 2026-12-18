@@ -158,9 +158,17 @@ def _warn_sandbox_product_error_unknown(waypoint: str) -> None:
 
 
 def _extract_shop_id(store: MarketplaceStore) -> Optional[int]:
+    if getattr(store, "shop_id", None) is not None:
+        try:
+            return int(store.shop_id)
+        except (TypeError, ValueError):
+            pass
     tail = (store.store_name or "").rsplit(" ", 1)[-1].strip()
     try:
-        return int(tail)
+        val = int(tail)
+        # Store back to permanent column if missing
+        store.shop_id = val
+        return val
     except ValueError:
         return None
 

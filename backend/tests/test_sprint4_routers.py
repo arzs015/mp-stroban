@@ -1,3 +1,5 @@
+import time
+
 """Pengujian QA Sprint 4 — router OAuth, webhook, approval, read, assistant.
 
 Semua tes memakai mock (monkeypatch fungsi pertukaran token + AIRouter) —
@@ -323,6 +325,45 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
     assert store_shp.store_name == "Toko Resmi Shopee ID"
     db.close()
 
+    # Test Shopee store with original name successfully syncs & refreshes using separate shop_id
+    db = TestingSessionLocal()
+    store_shp = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id_shopee).first()
+    store_shp.store_name = "Toko Resmi ABC"
+    db.commit()
+    db.close()
+
+    monkeypatch.setattr(sync_mod, "_refresh_shopee_token", lambda ref, sid: {"access_token": "shopee_refreshed_acc", "refresh_token": "shopee_refreshed_ref", "expire_in": 14400})
+    
+    class FakeSyncClient:
+        def __init__(self, *, timeout=20.0):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def get(self, url, *, params=None):
+            class Resp:
+                status_code = 200
+                is_error = False
+                def json(self):
+                    if "get_shop_info" in url:
+                        return {"response": {"shop_name": "Toko Resmi ABC"}}
+                    elif "get_item_list" in url:
+                        return {"response": {"item": []}}
+                    elif "get_order_list" in url:
+                        return {"response": {"order_list": [], "more": False}}
+                    return {"response": {}}
+            return Resp()
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeSyncClient)
+
+    res_sync = client.post(f"/api/v1/stores/{store_id_shopee}/sync")
+    assert res_sync.status_code == 200
+    sync_body = res_sync.json()
+    assert sync_body["success"] is True
+    assert sync_body["store_id"] == store_id_shopee
+
+
     # 2. Test TikTok OAuth callback fetching real shop name via /authorization/202309/shops
     def fake_tiktok_exchange(code, state):
         return {
@@ -399,7 +440,7 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
     assert d_store["total_orders"] == 1
     assert d_store["total_qty_sold"] == 2
     assert len(d_store["by_store"]) == 1
-    assert d_store["by_store"][0]["store_name"] == "Toko Resmi Shopee ID"
+    assert d_store["by_store"][0]["store_name"] == "Toko Resmi ABC"
 
     # Test custom period and date bounds
     start_str = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
