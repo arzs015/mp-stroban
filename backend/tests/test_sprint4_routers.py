@@ -193,6 +193,72 @@ def test_shopee_oauth_callback_encrypts_tokens(monkeypatch):
     assert decrypt_token(store.encrypted_refresh_token) == "sandbox_refresh_token_xyz"
     db.close()
 
+def test_shopee_multi_account_oauth_separate_and_reauth(monkeypatch):
+    """OAuth Shopee shop_id=111111 lalu shop_id=222222 di workspace yang sama -> 2 toko terpisah.
+    OAuth ulang shop_id=111111 -> memperbarui toko pertama (tetap 2 toko, bukan 3).
+    """
+    import app.oauth_router as oauth
+
+    db = TestingSessionLocal()
+    ws = Workspace(name=f"WS Multi Shopee {uuid.uuid4()}")
+    db.add(ws)
+    db.commit()
+    db.refresh(ws)
+    ws_id = ws.id
+    db.close()
+
+    def fake_exchange(code, shop_id):
+        return {
+            "access_token": f"access_token_{shop_id}",
+            "refresh_token": f"refresh_token_{shop_id}",
+            "expire_in": 14400,
+        }
+
+    monkeypatch.setattr(oauth, "_exchange_shopee_token", fake_exchange)
+
+    # 1. OAuth Shopee shop_id=111111
+    res1 = client.get(
+        "/api/v1/oauth/shopee/callback",
+        params={"code": "code-111", "shop_id": 111111, "workspace_id": ws_id},
+    )
+    assert res1.status_code == 200
+    store1_id = res1.json()["store_id"]
+
+    # 2. OAuth Shopee shop_id=222222 di workspace yang sama -> harus buat toko baru (multi-akun)
+    res2 = client.get(
+        "/api/v1/oauth/shopee/callback",
+        params={"code": "code-222", "shop_id": 222222, "workspace_id": ws_id},
+    )
+    assert res2.status_code == 200
+    store2_id = res2.json()["store_id"]
+    assert store2_id != store1_id
+
+    db = TestingSessionLocal()
+    stores = db.query(MarketplaceStore).filter(MarketplaceStore.workspace_id == ws_id).all()
+    assert len(stores) == 2
+    shop_ids = {s.shop_id for s in stores}
+    assert shop_ids == {111111, 222222}
+    db.close()
+
+    # 3. OAuth ulang shop_id=111111 -> pastikan memperbarui toko pertama (tetap 2 toko, bukan 3)
+    res3 = client.get(
+        "/api/v1/oauth/shopee/callback",
+        params={"code": "code-111-reauth", "shop_id": 111111, "workspace_id": ws_id},
+    )
+    assert res3.status_code == 200
+    store1_reauth_id = res3.json()["store_id"]
+    assert store1_reauth_id == store1_id
+
+    db = TestingSessionLocal()
+    stores_after = db.query(MarketplaceStore).filter(MarketplaceStore.workspace_id == ws_id).all()
+    assert len(stores_after) == 2
+    store1_db = db.query(MarketplaceStore).filter(MarketplaceStore.id == store1_id).first()
+    assert decrypt_token(store1_db.encrypted_access_token) == "access_token_111111"
+    db.close()
+
+
+
+
 
 def test_tiktok_oauth_callback_uses_authorized_code(monkeypatch):
     import app.oauth_router as oauth
@@ -281,9 +347,15 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
     import app.oauth_router as oauth
     import app.sync_router as sync_mod
 
-    # 1. Test Shopee OAuth callback fetching real shop name via get_shop_info
-    ws_id, _ = _make_workspace_store(platform="shopee", store_name="Shopee Shop 123456")
+    db = TestingSessionLocal()
+    ws = Workspace(name=f"WS S8 {uuid.uuid4()}")
+    db.add(ws)
+    db.commit()
+    db.refresh(ws)
+    ws_id = ws.id
+    db.close()
 
+    # 1. Test Shopee OAuth callback fetching real shop name via get_shop_info
     def fake_shopee_exchange(code, shop_id):
         return {
             "access_token": "shopee_acc_s8",
@@ -768,6 +840,51 @@ def test_shopee_token_exchange_selects_base_url_from_env(monkeypatch, caplog):
     monkeypatch.setenv("SHOPEE_API_BASE_URL", "https://override.example.test/")
     oauth._exchange_shopee_token("MUST_NOT_APPEAR_IN_LOGS_CODE", 123456)
     assert captured["url"] == "https://override.example.test/api/v2/auth/token/get"
+
+
+def test_shopee_token_refresh_selects_base_url_from_env(monkeypatch, caplog):
+    """SHOPEE_ENV menjadi penentu host refresh token Shopee (/api/v2/auth/access_token/get)."""
+    import logging
+    import app.oauth_router as oauth
+
+    captured = {}
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            captured["timeout"] = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, params, json):
+            captured["url"] = url
+            captured["params"] = params
+            captured["json"] = json
+            return _FakeShopeeResponse()
+
+    monkeypatch.setattr(oauth.httpx, "Client", FakeClient)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "MUST_NOT_APPEAR_IN_LOGS_KEY")
+    monkeypatch.delenv("SHOPEE_API_BASE_URL", raising=False)
+
+    cases = [
+        ("sandbox", oauth.SHOPEE_SANDBOX_BASE_URL),
+        ("production", oauth.SHOPEE_PRODUCTION_BASE_URL),
+    ]
+    for env_value, expected_host in cases:
+        monkeypatch.setenv("SHOPEE_ENV", env_value)
+        with caplog.at_level(logging.INFO):
+            result = oauth._refresh_shopee_token("MUST_NOT_APPEAR_IN_LOGS_REFRESH", 123456)
+        assert captured["url"] == f"{expected_host}/api/v2/auth/access_token/get"
+        assert captured["json"] == {
+            "refresh_token": "MUST_NOT_APPEAR_IN_LOGS_REFRESH",
+            "partner_id": 12345,
+            "shop_id": 123456,
+        }
+
 
     for secret in (
         "MUST_NOT_APPEAR_IN_LOGS_KEY",

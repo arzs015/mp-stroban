@@ -179,13 +179,16 @@ def _store_oauth_tokens(
     store = None
     if shop_id is not None and platform == "shopee":
         store = query.filter(MarketplaceStore.shop_id == shop_id).first()
+    else:
+        if shop_id is not None:
+            store = query.filter(MarketplaceStore.shop_id == shop_id).first()
 
-    if store is None:
-        # Coba cari berdasarkan store_name yang persis sama
-        store = query.filter(MarketplaceStore.store_name == store_name).first()
-    if store is None:
-        # Atau ambil toko pertama di workspace dengan platform yang sama (untuk memperbarui nama toko lama atau placeholder)
-        store = query.first()
+        if store is None:
+            # Coba cari berdasarkan store_name yang persis sama
+            store = query.filter(MarketplaceStore.store_name == store_name).first()
+        if store is None:
+            # Atau ambil toko pertama di workspace dengan platform yang sama (untuk memperbarui nama toko lama atau placeholder)
+            store = query.first()
 
     if store is None:
         if not workspace_id:
