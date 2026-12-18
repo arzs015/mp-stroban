@@ -65,7 +65,7 @@ class ProductSKU(Base):
 class Order(Base):
     __tablename__ = "orders"
     id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()))
-    order_sn = Column(String(100), unique=True, nullable=False)
+    order_sn = Column(String(100), nullable=False)
     store_id = Column(PGUUID, ForeignKey("marketplace_stores.id", ondelete="CASCADE"), nullable=False)
     buyer_username = Column(String(100))
     order_status = Column(String(50), nullable=False)
@@ -75,6 +75,7 @@ class Order(Base):
     timezone = Column(String(50), nullable=False, default='Asia/Jakarta')
     occurred_at = Column(DateTime(timezone=True), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.current_timestamp())
+    __table_args__ = (UniqueConstraint('store_id', 'order_sn'),)
 
 class OrderItem(Base):
     __tablename__ = "order_items"

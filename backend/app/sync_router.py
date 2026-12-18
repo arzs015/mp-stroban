@@ -318,7 +318,7 @@ def _fetch_shopee(store, access_token):
         order_sns = [entry.get("order_sn") for entry in order_entries[:_MAX_ORDERS]]
         detail = _shopee_get(cfg, "/api/v2/order/get_order_detail", access_token, shop_id,
             {"order_sn_list": ",".join(str(s) for s in order_sns[:50]),
-             "response_optional_fields": "item_list,total_amount,buyer_user_id"})
+             "response_optional_fields": "item_list,total_amount,buyer_username,buyer_user_id"})
         infos_by_sn = {info.get("order_sn"): info
                        for info in (detail.get("order_info") or [])
                        if isinstance(info, dict) and info.get("order_sn") is not None}
@@ -632,35 +632,48 @@ def _persist_sync(db, store, fetched):
         sn = _str(o.get("order_sn"), 100)
         if not sn:
             continue
-        row = db.query(Order).filter(Order.store_id == store.id, Order.order_sn == sn).first()
-        is_new = row is None
-        if is_new:
-            row = Order(store_id=store.id, order_sn=sn,
-                        buyer_username=o.get("buyer_username"),
-                        order_status=_str(o.get("order_status"), 50),
-                        total_amount=_decimal(o.get("total_amount")),
-                        shipping_fee=_decimal(o.get("shipping_fee")),
-                        currency="IDR", timezone="Asia/Jakarta",
-                        occurred_at=o.get("occurred_at") or datetime.now(timezone.utc))
-            db.add(row)
-            db.flush()
-        else:
-            row.order_status = _str(o.get("order_status"), 50)
-            row.total_amount = _decimal(o.get("total_amount"))
-            row.shipping_fee = _decimal(o.get("shipping_fee"))
-            if o.get("buyer_username"):
-                row.buyer_username = o["buyer_username"]
-        if is_new:
-            for it in o.get("items") or []:
-                sku = sku_by_code.get(_str(it.get("sku_code"), 100))
-                if sku is None:
-                    sku = db.query(ProductSKU).filter(ProductSKU.store_id == store.id,
-                        ProductSKU.sku_code == _str(it.get("sku_code"), 100)).first()
-                db.add(OrderItem(order_id=row.id,
-                                 sku_id=sku.id if sku else None,
-                                 quantity=max(_int(it.get("quantity")), 1),
-                                 unit_price=_decimal(it.get("unit_price"))))
-        order_count += 1
+        try:
+            row = db.query(Order).filter(Order.store_id == store.id, Order.order_sn == sn).first()
+            is_new = row is None
+            if is_new:
+                row = Order(store_id=store.id, order_sn=sn,
+                            buyer_username=o.get("buyer_username"),
+                            order_status=_str(o.get("order_status"), 50),
+                            total_amount=_decimal(o.get("total_amount")),
+                            shipping_fee=_decimal(o.get("shipping_fee")),
+                            currency="IDR", timezone="Asia/Jakarta",
+                            occurred_at=o.get("occurred_at") or datetime.now(timezone.utc))
+                db.add(row)
+                db.flush()
+            else:
+                row.order_status = _str(o.get("order_status"), 50)
+                row.total_amount = _decimal(o.get("total_amount"))
+                row.shipping_fee = _decimal(o.get("shipping_fee"))
+                if o.get("buyer_username"):
+                    row.buyer_username = o["buyer_username"]
+            if is_new:
+                for it in o.get("items") or []:
+                    sku = sku_by_code.get(_str(it.get("sku_code"), 100))
+                    if sku is None:
+                        sku = db.query(ProductSKU).filter(ProductSKU.store_id == store.id,
+                            ProductSKU.sku_code == _str(it.get("sku_code"), 100)).first()
+                    db.add(OrderItem(order_id=row.id,
+                                     sku_id=sku.id if sku else None,
+                                     quantity=max(_int(it.get("quantity")), 1),
+                                     unit_price=_decimal(it.get("unit_price"))))
+            order_count += 1
+        except Exception as exc:
+            db.rollback()
+            # Cek apakah order_sn sudah ada di store lain (integrity error / unique conflict lintas toko)
+            existing_other = db.query(Order).filter(Order.order_sn == sn, Order.store_id != store.id).first()
+            if existing_other:
+                # Constraint UNIQUE(order_sn) lama di DB SQLite lama bentrok lintas toko.
+                # Isolasi tenant: jangan ubah/hapus data toko lain; lewati dengan aman.
+                logger.warning("order_sn %s already exists in another store (legacy global "
+                               "UNIQUE constraint); skipped for store %s", sn, store.id)
+            else:
+                logger.error(f"Error persisting order_sn {sn}: {type(exc).__name__}")
+                raise
     return sku_count, order_count
 
 
@@ -706,7 +719,12 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
             )
         try:
             if platform == "shopee":
-                shop_id = int(store.store_name.rsplit(" ", 1)[-1])
+                shop_id = _extract_shop_id(store)
+                if shop_id is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Shopee shop_id not available for this store; reconnect via OAuth callback first",
+                    )
                 rdata = _refresh_shopee_token(refresh_plain, shop_id)
                 new_acc = rdata.get("access_token") or ""
                 new_ref = rdata.get("refresh_token") or refresh_plain

@@ -265,7 +265,7 @@ def test_shopee_sync_sandbox_idempotent_and_secret_safe(sync_client, monkeypatch
         p.get("order_sn_list") == "250101ABC"
         and isinstance(p.get("order_sn_list"), str)
         and "order_sn" not in p
-        and p.get("response_optional_fields") == "item_list,total_amount,buyer_user_id"
+        and p.get("response_optional_fields") == "item_list,total_amount,buyer_username,buyer_user_id"
         for p in order_detail_calls
     ), order_detail_calls
     for secret in SENSITIVE:
@@ -1125,7 +1125,7 @@ def test_shopee_sandbox_product_error_unknown_continues_to_orders(
         p.get("order_sn_list") == "SBX-ORDER-1"
         and isinstance(p.get("order_sn_list"), str)
         and "order_sn" not in p
-        and p.get("response_optional_fields") == "item_list,total_amount,buyer_user_id"
+        and p.get("response_optional_fields") == "item_list,total_amount,buyer_username,buyer_user_id"
         for p in order_detail_calls
     ), order_detail_calls
 
@@ -1222,7 +1222,7 @@ def test_shopee_zero_products_skips_get_item_base_info(
         p.get("order_sn_list") == "ZERO-ORDER-1"
         and isinstance(p.get("order_sn_list"), str)
         and "order_sn" not in p
-        and p.get("response_optional_fields") == "item_list,total_amount,buyer_user_id"
+        and p.get("response_optional_fields") == "item_list,total_amount,buyer_username,buyer_user_id"
         for p in order_detail_calls
     ), order_detail_calls
 
@@ -1317,6 +1317,123 @@ def test_delete_store_with_relations_cascades_properly() -> None:
         assert db2.query(ApprovalAction).filter_by(store_id=store_id).count() == 0
     finally:
         db2.close()
+    app.dependency_overrides.clear()
+
+
+def test_shopee_sync_order_duplicate_and_detail_fields(monkeypatch) -> None:
+    """Uji sinkronisasi pesanan Shopee:
+    1. Deduplikasi order_sn dalam satu batch.
+    2. order_sn yang sama di toko lain tidak menyebabkan IntegrityError 500 (ditangani secara aman).
+    3. Detail pesanan mengisi order_status dan total_amount aktual (Decimal, bukan 0.0).
+    """
+    from app.database import Base, get_db
+    from app.main import app
+    from app.models import Workspace, MarketplaceStore, Order, ProductSKU
+    from app.utils import encrypt_token
+    import app.sync_router as sync_mod
+
+    engine = create_engine(
+        "sqlite:///:memory:?cache=shared", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    db = TestingSessionLocal()
+    ws = Workspace(name="WS Duplicate Test")
+    db.add(ws)
+    db.commit()
+    db.refresh(ws)
+
+    store1 = MarketplaceStore(
+        workspace_id=ws.id, platform="shopee", store_name="Store 1", shop_id=111,
+        encrypted_access_token=encrypt_token("acc1"), encrypted_refresh_token=encrypt_token("ref1"),
+        token_expires_at=datetime.now(timezone.utc) + timedelta(days=1), is_active=True
+    )
+    store2 = MarketplaceStore(
+        workspace_id=ws.id, platform="shopee", store_name="STROBAN", shop_id=222,
+        encrypted_access_token=encrypt_token("acc2"), encrypted_refresh_token=encrypt_token("ref2"),
+        token_expires_at=datetime.now(timezone.utc) + timedelta(days=1), is_active=True
+    )
+    db.add_all([store1, store2])
+    db.commit()
+    db.refresh(store1)
+    db.refresh(store2)
+
+    # Insert conflicting order_sn for store1 first
+    existing_order = Order(
+        store_id=store1.id, order_sn="261218821Q5VAU", order_status="COMPLETED",
+        total_amount=Decimal("100000.00"), currency="IDR", timezone="Asia/Jakarta",
+        occurred_at=datetime.now(timezone.utc)
+    )
+    db.add(existing_order)
+    db.commit()
+    store1_id = str(store1.id)
+    store2_id = str(store2.id)
+    db.close()
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    local_client = TestClient(app)
+
+    # Mock shopee get
+    detail_params = []
+
+    # _shopee_get asli mengembalikan isi "response" saja (bukan envelope).
+    def fake_shopee_get(cfg, waypoint, access_token, shop_id, params):
+        if "get_order_list" in waypoint:
+            # Batch containing duplicate order_sn
+            return {"order_list": [
+                {"order_sn": "261218821Q5VAU", "order_status": "READY_TO_SHIP"},
+                {"order_sn": "261218821Q5VAU", "order_status": "READY_TO_SHIP"}
+            ]}
+        if "get_order_detail" in waypoint:
+            detail_params.append(dict(params))
+            return {"order_info": [{
+                "order_sn": "261218821Q5VAU", "order_status": "READY_TO_SHIP",
+                "total_amount": 250000, "buyer_username": "stroban_buyer",
+                "create_time": int(time.time()),
+                "item_list": [{"item_sku": "SKU-2", "model_quantity_purchased": 1, "model_discounted_price": 250000}]
+            }]}
+        return {}
+
+    monkeypatch.setattr(sync_mod, "_shopee_get", fake_shopee_get)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PARTNER_KEY", "test-partner-key")
+    monkeypatch.setenv("SHOPEE_ENV", "sandbox")
+
+    # Sync store2 (STROBAN) which receives the order_sn already existing in store1
+    r = local_client.post(f"/api/v1/stores/{store2_id}/sync")
+    assert r.status_code == 200, r.text
+    data = r.json()
+    assert data["success"] is True
+    assert data["orders_synced"] == 1
+
+    # Verify database state for store2
+    db3 = TestingSessionLocal()
+    try:
+        orders_store2 = db3.query(Order).filter_by(store_id=store2_id).all()
+        assert len(orders_store2) == 1
+        ord2 = orders_store2[0]
+        assert ord2.order_sn == "261218821Q5VAU"
+        assert ord2.order_status == "READY_TO_SHIP"
+        assert ord2.total_amount == Decimal("250000.00")
+        assert isinstance(ord2.total_amount, Decimal)
+        assert ord2.buyer_username == "stroban_buyer"
+        # Order milik toko pertama tidak tersentuh.
+        ord1 = db3.query(Order).filter_by(store_id=store1_id).one()
+        assert ord1.order_status == "COMPLETED"
+    finally:
+        db3.close()
+    app.dependency_overrides.clear()
+
+
+
     app.dependency_overrides.clear()
 
 
