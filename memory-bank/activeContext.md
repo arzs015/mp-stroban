@@ -1,5 +1,44 @@
+- **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
+- **Selesai Dikerjakan**:
+  - Menyelesaikan 4 penyempurnaan UI di `frontend/stroban-ui` (branding: Stroban, i18n `id`, `en`, `zh`, tanpa menyentuh backend):
+    1. **Tombol "Sinkronkan Semua" (`StoreConnections`)**:
+       - Menambahkan tombol **"Sinkronkan Semua"** (atau "Sync All") di sebelah tombol tambah toko (aktif jika ada >= 1 toko terhubung).
+       - Saat diklik, menjalankan `syncStore` secara berurutan untuk semua toko aktif, menampilkan progres real-time (`Menyinkronkan X/Y...`), disable tombol selama proses, invalidate seluruh query kunci (`store-connections`, `dashboard-summary`, `profit-sku`, `product-skus`, `ads-burn`), dan memunculkan toast ringkasan sukses/gagal.
+    2. **Catatan Status Pesanan (`DashboardSummaryView`)**:
+       - Menambahkan catatan teks kecil yang bersih di bawah kartu KPI Omset/Pesanan/Qty yang menjelaskan bahwa angka menghitung pesanan aktif & selesai (`COMPLETED`, `DELIVERED`, `TO_CONFIRM_RECEIVE`, `SHIPPED`, `PROCESSED`) dan mengecualikan pesanan `CANCELLED` & `IN_CANCEL` (mendukung i18n `id`, `en`, `zh`).
+    3. **Pengelompokan Sumbu X Grafik Tren Adaptif (`DashboardSummaryView`)**:
+       - Saat `period === "year"`: agregasi array `series` harian menjadi **per Bulan & Tahun** (mis. `Des 2025`, `Jan 2026`, dll).
+       - Saat `period === "month"`: agregasi array `series` harian menjadi **per Minggu** (mis. `Mgg 1 Des`, `Mgg 2 Des`, dll).
+       - Saat `period === "week"`, `"day"`, atau `"custom"`: tetap menampilkan tanggal harian yang rapi.
+    4. **Perbaikan 2 Bug Kecil**:
+       - Kolom **Pesanan** pada tabel **Performa per Toko** (`by_store`) kini membaca field yang benar dari response API (`total_orders` / `totalOrders` / `orders`) dengan fallback aman tanpa nilai `0`.
+       - Menyamakan label **"Select Stores: All Stores"** menjadi **"Pilih Toko: Semua Toko"** (atau terjemahan i18n yang konsisten) saat bahasa aktif `id`.
+    5. **Verifikasi Build**: Berhasil memverifikasi dengan `npx tsc --noEmit` dan `npm run build` di `frontend/stroban-ui` tanpa error.
+- **Kontrak Aktif**:
+  - UI Stroban Commerce AI di `frontend/stroban-ui` diperkaya dengan fitur Sinkronkan Semua, catatan status pesanan, grafik tren adaptif, dan perbaikan label/tabel performa per toko.
+- **Tugas Berikutnya**:
+  - Menyerahkan hasil pengerjaan kepada QA & Tester atau Manajer Agent untuk verifikasi akhir.
+- **Risiko / Approval Gate**:
+  - Semua perubahan UI berdiri di atas API frontend/backend yang sudah ada dan telah lulus unit test Python serta TypeScript check / build production.
+
+
 - **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
 - **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
+- **Agent Pengirim & Provider**: Back End & SQL / OpenRouter & Groq
+- **Agent Penerima & Provider Berikutnya**: Manajer Agent / Gemini
+- **Selesai Dikerjakan**:
+  - Memperbaiki SyntaxError pada `backend/app/assistant_router.py` (duplikasi definisi `_SYSTEM_PROMPT` yang menyebabkan kesalahan sintaksis).
+  - Memastikan `backend/app/assistant_router.py` lolos `python -m py_compile`.
+  - Menjalankan suite test `backend/.venv/Scripts/python.exe -m pytest -q` dan seluruh 103 unit test berhasil lulus (**103 passed**).
+- **Kontrak Aktif**:
+  - File `backend/app/assistant_router.py` bersih dari duplikasi string prompt.
+- **Tugas Berikutnya**:
+  - Melanjutkan pengembangan / verifikasi berikutnya.
+- **Risiko / Approval Gate**:
+  - Semua unit test lulus dengan sukses.
+
+
 - **Selesai Dikerjakan**:
   - Memperbaiki penanganan `shop_id` Shopee pada OAuth callback dan endpoint sync:
     1. **Model `MarketplaceStore`**: Menambahkan kolom permanen `shop_id = Column(Integer, nullable=True)`.

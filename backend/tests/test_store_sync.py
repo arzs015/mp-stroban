@@ -199,6 +199,10 @@ def test_shopee_sync_sandbox_idempotent_and_secret_safe(sync_client, monkeypatch
                                     "original_price": 75000,
                                     "stock_info": [{"current_stock": 9}]}]}})
             if "get_order_list" in url:
+                # Order hanya ada di chunk pertama; chunk berikutnya kosong
+                # sehingga full_history berhenti setelah 6 chunk kosong beruntun.
+                if abs(int(time.time()) - params["time_to"]) > 60:
+                    return _FakeResp({"error": "", "response": {"order_list": []}})
                 return _FakeResp({"error": "", "response": {"order_list": [{"order_sn": "250101ABC"}]}})
             if "get_order_detail" in url:
                 return _LeaseResp()
@@ -229,10 +233,10 @@ def test_shopee_sync_sandbox_idempotent_and_secret_safe(sync_client, monkeypatch
     assert calls and all(
         u.startswith("https://openplatform.sandbox.test-stable.shopee.sg") for u, _ in calls
     ), calls
-    # get_item_list wajib offset=0, page_size=50, item_status="NORMAL" (string biasa).
+    # get_item_list wajib offset=0, page_size=100, item_status="NORMAL" (string biasa).
     item_list_params = [p for u, p in calls if "get_item_list" in u]
     assert item_list_params and all(
-        p.get("offset") == 0 and p.get("page_size") == 50 and p.get("item_status") == "NORMAL"
+        p.get("offset") == 0 and p.get("page_size") == 100 and p.get("item_status") == "NORMAL"
         and isinstance(p.get("item_status"), str)
         for p in item_list_params
     ), item_list_params
@@ -246,14 +250,15 @@ def test_shopee_sync_sandbox_idempotent_and_secret_safe(sync_client, monkeypatch
         and "item_id" not in p
         for p in base_info_calls
     ), base_info_calls
-    # Penarikan pesanan: satu get_order_list (create_time, 14 hari, 50) +
-    # satu get_order_detail batch per sync (test memanggil sync 2x).
+    # Penarikan pesanan full_history: 1 chunk berisi + 6 chunk kosong beruntun
+    # = 7 get_order_list per sync (2 sync = 14), masing-masing create_time/14 hari/100,
+    # + satu get_order_detail batch per sync.
     order_list_calls = [p for u, p in calls if "get_order_list" in u]
-    assert len(order_list_calls) == 2, order_list_calls
+    assert len(order_list_calls) == 14, order_list_calls
     assert all(
         p.get("time_range_field") == "create_time"
         and "time_range_type" not in p
-        and p.get("page_size") == 50
+        and p.get("page_size") == 100
         and isinstance(p.get("time_from"), int)
         and isinstance(p.get("time_to"), int)
         and p["time_to"] - p["time_from"] == 14 * 86400
@@ -666,7 +671,7 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
         # shop_cipher adalah query parameter AKTUAL yang dikirim sekaligus
         # ikut ter-sign (bukan hanya di header) — yang di-sign = yang dikirim.
         assert params_p.get("shop_cipher") == "cipher-auto-9", params_p
-        assert params_p.get("page_size") == "20", params_p
+        assert params_p.get("page_size") == "100", params_p
         assert set(params_p) == {"app_key", "page_size", "timestamp",
                                  "shop_cipher", "sign"}, params_p
         assert "page_size" not in payload_p, payload_p
@@ -674,12 +679,14 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
             "MUST_NOT_APPEAR_SECRET", path_p, params_p, bytes(content_p))
         assert params_p.get("sign") == expected_p, (url_p, params_p)
 
-    # --- Cipher tersimpan ke store_name format aman ---
+    # --- Cipher tersimpan ke store_name format aman (dari nama toko asli API) ---
     from app.models import MarketplaceStore, Order, ProductSKU
 
     db = factory()
     store = db.query(MarketplaceStore).filter_by(id=store_id).first()
-    assert store.store_name == "TikTok Shop cipher-auto-9", store.store_name
+    # Setelah fix: store_name harus berisi nama toko asli dari API (seperti "Toko Auto")
+    # BUKAN "TikTok Shop <cipher>", dan jangan menimpa nama jika sudah ada.
+    assert store.store_name == "Toko Auto", store.store_name
     assert store.last_sync_at is not None
     assert db.query(ProductSKU).filter_by(store_id=store_id).count() == 1
     assert db.query(Order).filter_by(store_id=store_id, order_sn="TT-ORDER-1").count() == 1
@@ -688,6 +695,52 @@ def test_tiktok_sync_without_cipher_resolves_via_authorized_shops(
     for secret in SENSITIVE + (expected_sign,):
         assert secret not in r.text
         assert secret not in caplog.text
+
+
+def test_tiktok_sync_preserves_real_name_and_handles_empty_name(sync_client, monkeypatch):
+    """Pastikan sync TikTok menyimpan 'Stroban' dan tidak menimpa nama asli saat field name kosong."""
+    client, factory = sync_client
+    # Toko sudah memiliki nama asli "Stroban"
+    store_id, _ws = _make_store(factory, platform="tiktok", store_name="Stroban")
+
+    class FakeClient:
+        def __init__(self, *, timeout):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, *, params, headers):
+            if "/authorization/202309/shops" in url:
+                # API mengembalikan name kosong atau ROW_ (meskipun seharusnya asli)
+                return _FakeResp({"code": 0, "message": "ok", "data": {"shops": [
+                    {"cipher": "cipher-empty-name", "name": ""}]}})
+            raise AssertionError(url)
+
+        def post(self, url, *, params, headers, content):
+            if "products/search" in url:
+                return _FakeResp({"code": 0, "message": "ok", "data": {"products": []}})
+            return _FakeResp({"code": 0, "message": "ok", "data": {"orders": []}})
+
+    import app.sync_router as sync_mod
+
+    monkeypatch.setattr(sync_mod.httpx, "Client", FakeClient)
+    monkeypatch.setenv("TIKTOK_APP_KEY", "tt-key-qa")
+    monkeypatch.setenv("TIKTOK_APP_SECRET", "secret")
+    monkeypatch.delenv("TIKTOK_API_BASE_URL", raising=False)
+
+    r = client.post(f"/api/v1/stores/{store_id}/sync", params={"workspace_id": _ws})
+    assert r.status_code == 200, r.text
+
+    from app.models import MarketplaceStore
+    db = factory()
+    store = db.query(MarketplaceStore).filter_by(id=store_id).first()
+    # Nama asli "Stroban" TIDAK boleh tertimpa meskipun API mengembalikan name kosong
+    assert store.store_name == "Stroban", store.store_name
+    db.close()
 
 
 def test_tiktok_sync_money_string_and_amount_forms(sync_client, monkeypatch, caplog):
@@ -970,13 +1023,14 @@ def test_shopee_shop_level_sign_and_order_window_params(sync_client, monkeypatch
         assert params["partner_id"] == "12345"
         assert params["shop_id"] == 123456
 
-    # Satu panggilan get_order_list: time_range_field=create_time,
-    # time_from=now-14 hari, time_to=now (int detik), page_size=50.
-    assert len(order_list_calls) == 1, order_list_calls
+    # full_history: order_list selalu kosong -> berhenti setelah 6 chunk kosong
+    # beruntun (6 panggilan). Chunk pertama: time_range_field=create_time,
+    # time_from=now-14 hari, time_to=now (int detik), page_size=100.
+    assert len(order_list_calls) == 6, order_list_calls
     params = order_list_calls[0]
     assert params.get("time_range_field") == "create_time", params
     assert "time_range_type" not in params, params
-    assert params.get("page_size") == 50, params
+    assert params.get("page_size") == 100, params
     assert isinstance(params.get("time_from"), int) and isinstance(params.get("time_to"), int), params
     assert params["time_to"] - params["time_from"] == 14 * 86400, params
     assert abs(int(time.time()) - params["time_to"]) <= 5, params
@@ -1069,6 +1123,8 @@ def test_shopee_sandbox_product_error_unknown_continues_to_orders(
                 return _FakeResp({"error": "product.error_unknown",
                                   "message": "sandbox product listing unavailable"})
             if "get_order_list" in url:
+                if abs(int(time.time()) - params["time_to"]) > 60:
+                    return _FakeResp({"error": "", "response": {"order_list": []}})
                 return _FakeResp({"error": "", "response": {"order_list": [{"order_sn": "SBX-ORDER-1"}]}})
             if "get_order_detail" in url:
                 return _FakeResp({"error": "", "response": {"order_info": [{
@@ -1099,7 +1155,7 @@ def test_shopee_sandbox_product_error_unknown_continues_to_orders(
     # Parameter wajib get_item_list tetap terkirim dengan benar.
     item_list_params = [p for u, p in calls if "get_item_list" in u]
     assert item_list_params and all(
-        p.get("offset") == 0 and p.get("page_size") == 50
+        p.get("offset") == 0 and p.get("page_size") == 100
         and p.get("item_status") == "NORMAL"
         and isinstance(p.get("item_status"), str)
         for p in item_list_params
@@ -1109,12 +1165,12 @@ def test_shopee_sandbox_product_error_unknown_continues_to_orders(
     assert any("get_order_list" in u for u, _ in calls), calls
     assert any("get_order_detail" in u for u, _ in calls), calls
 
-    # get_order_list wajib create_time/14 hari/page_size=50; detail batch via order_sn_list.
+    # get_order_list wajib create_time/14 hari/page_size=100; detail batch via order_sn_list.
     order_list_calls = [p for u, p in calls if "get_order_list" in u]
     assert order_list_calls and all(
         p.get("time_range_field") == "create_time"
         and "time_range_type" not in p
-        and p.get("page_size") == 50
+        and p.get("page_size") == 100
         and isinstance(p.get("time_from"), int)
         and isinstance(p.get("time_to"), int)
         and p["time_to"] - p["time_from"] == 14 * 86400
@@ -1173,6 +1229,8 @@ def test_shopee_zero_products_skips_get_item_base_info(
             if "get_item_base_info" in url:
                 raise AssertionError("get_item_base_info must not be called for empty item list")
             if "get_order_list" in url:
+                if abs(int(time.time()) - params["time_to"]) > 60:
+                    return _FakeResp({"error": "", "response": {"order_list": []}})
                 return _FakeResp({"error": "", "response": {"order_list": [{"order_sn": "ZERO-ORDER-1"}]}})
             if "get_order_detail" in url:
                 return _FakeResp({"error": "", "response": {"order_info": [{
@@ -1206,12 +1264,12 @@ def test_shopee_zero_products_skips_get_item_base_info(
     assert any("get_order_list" in u for u, _ in calls), calls
     assert any("get_order_detail" in u for u, _ in calls), calls
 
-    # Parameter pesanan wajib (create_time/14 hari/50 + order_sn_list batch).
+    # Parameter pesanan wajib (create_time/14 hari/100 + order_sn_list batch).
     order_list_calls = [p for u, p in calls if "get_order_list" in u]
     assert order_list_calls and all(
         p.get("time_range_field") == "create_time"
         and "time_range_type" not in p
-        and p.get("page_size") == 50
+        and p.get("page_size") == 100
         and isinstance(p.get("time_from"), int)
         and isinstance(p.get("time_to"), int)
         and p["time_to"] - p["time_from"] == 14 * 86400

@@ -50,10 +50,19 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["sync"])
 
-_MAX_ITEMS = 100
-_MAX_ORDERS = 100
-_ORDER_LOOKBACK_DAYS = 30
-_SHOPEE_ORDER_LOOKBACK_DAYS = 14  # get_order_list: time_from = now - 14 hari (satu jendela)
+_ORDER_LOOKBACK_DAYS = 30  # TikTok: jendela default bila full_history=False & days_back kosong
+_SHOPEE_ORDER_LOOKBACK_DAYS = 14  # Shopee: jendela default (satu chunk) bila full_history=False
+
+# --- Pagination / full-history ---------------------------------------------
+_SHOPEE_PAGE_SIZE = 100            # get_item_list & get_order_list
+_SHOPEE_BASE_INFO_BATCH = 50       # maks item_id per get_item_base_info
+_SHOPEE_DETAIL_BATCH = 50          # maks order_sn per get_order_detail
+_SHOPEE_ORDER_CHUNK_DAYS = 14      # lebar satu jendela get_order_list
+_SHOPEE_EMPTY_CHUNK_STOP = 6       # chunk kosong beruntun (~84 hari) -> stop (full_history)
+_SHOPEE_MAX_CHUNKS = 260           # safety cap ~10 tahun
+_MAX_PAGES_PER_LOOP = 10000        # safety cap anti-infinite-loop per loop pagination
+_TIKTOK_SYNC_PAGE_SIZE = "100"     # query param ter-sign (string)
+_TIKTOK_MAX_PAGES = 5000           # safety cap halaman per endpoint TikTok
 
 
 def _decimal(value: Any) -> Decimal:
@@ -211,11 +220,143 @@ def _shopee_get(cfg, waypoint, access_token, shop_id, extra_params=None):
             detail=(f"Shopee sync failed (path={waypoint}, http={http_status}, "
                     f"error={safe_error!r}, message={safe_message!r})"),
         )
-    return data.get("response") or {}
+    resp_val = data.get("response")
+    if resp_val is not None:
+        return resp_val
+    return {}
 
 
-def _fetch_shopee(store, access_token):
-    """Tarik produk/SKU + pesanan terbaru Shopee (read-only, sandbox-aware)."""
+def _order_info_list(detail):
+    """Parse order detail from Shopee response into {order_sn: info} dict.
+
+    Shopee may return the detail under several keys:
+      - 'order_info' (list of dicts with order_sn)
+      - 'order_list'
+      - 'order_detail_list'
+      - 'orders'
+    Returns a list of dicts each having at least 'order_sn'.
+    """
+    if isinstance(detail, list):
+        return detail
+    elif isinstance(detail, dict):
+        candidates = (
+            detail.get("order_info") or detail.get("order_list") or detail.get("order_detail_list") or detail.get("orders") or []
+        )
+        if isinstance(candidates, list) and all(isinstance(item, dict) for item in candidates):
+            return [info for info in candidates if isinstance(info, dict) and info.get("order_sn") is not None]
+        else:
+            return []
+    else:
+        return []
+
+
+def _chunks(seq, size):
+    """Pecah list menjadi potongan berukuran maksimal ``size``."""
+    for start in range(0, len(seq), size):
+        yield seq[start:start + size]
+
+
+def _shopee_list_items(cfg, access_token, shop_id):
+    """Loop pagination get_item_list (offset=next_offset, page_size=100).
+
+    Mengembalikan (listed_items, pages_fetched). Degradasi sandbox
+    product.error_unknown pada halaman PERTAMA -> daftar kosong (sync lanjut ke
+    pesanan); error lain / halaman berikutnya tetap 502 jujur.
+    """
+    item_list_path = "/api/v2/product/get_item_list"
+    listed, seen_ids = [], set()
+    offset, pages = 0, 0
+    seen_offsets = set()
+    while pages < _MAX_PAGES_PER_LOOP:
+        seen_offsets.add(offset)
+        try:
+            # item_status="NORMAL" sebagai string biasa (bukan list JSON).
+            listing = _shopee_get(cfg, item_list_path, access_token, shop_id,
+                                  {"offset": offset, "page_size": _SHOPEE_PAGE_SIZE,
+                                   "item_status": "NORMAL"})
+        except HTTPException as exc:
+            if pages == 0 and _is_sandbox_product_error_unknown(exc, item_list_path):
+                _warn_sandbox_product_error_unknown(item_list_path)
+                return [], 0
+            raise
+        pages += 1
+        for item in listing.get("item") or []:
+            item_id = item.get("item_id") if isinstance(item, dict) else None
+            if item_id is not None and item_id not in seen_ids:
+                seen_ids.add(item_id)
+                listed.append(item)
+        if not listing.get("has_next_page"):
+            break
+        next_offset = listing.get("next_offset")
+        if next_offset is None or next_offset in seen_offsets:
+            break  # safety: offset tidak maju -> hindari loop tak berujung
+        offset = next_offset
+    return listed, pages
+
+
+def _shopee_list_orders(cfg, access_token, shop_id, full_history, days_back):
+    """Tarik daftar order_sn per chunk 14 hari mundur dari sekarang.
+
+    Mengembalikan (order_entries_unik, pages_fetched, chunks_fetched).
+    - ``days_back`` terisi: rentang tetap ``days_back`` hari (chunk terakhir
+      dipotong di batas), tanpa early-stop.
+    - ``full_history`` & ``days_back`` kosong: mundur sampai
+      ``_SHOPEE_EMPTY_CHUNK_STOP`` chunk kosong beruntun atau
+      ``_SHOPEE_MAX_CHUNKS`` (safety cap).
+    - Selain itu: satu jendela default 14 hari.
+    Di tiap chunk, cursor = next_cursor selama ``more`` True (page_size=100).
+    """
+    path = "/api/v2/order/get_order_list"
+    chunk_secs = _SHOPEE_ORDER_CHUNK_DAYS * 86400
+    now_ts = int(time.time())
+    open_ended = bool(full_history) and days_back is None
+    if open_ended:
+        earliest = None
+    else:
+        window_days = days_back if days_back is not None else _SHOPEE_ORDER_LOOKBACK_DAYS
+        earliest = now_ts - int(window_days) * 86400
+
+    entries, seen_sn = [], set()
+    pages = chunks = empty_streak = 0
+    time_to = now_ts
+    while chunks < _SHOPEE_MAX_CHUNKS:
+        if earliest is not None and time_to <= earliest:
+            break
+        time_from = time_to - chunk_secs
+        if earliest is not None:
+            time_from = max(time_from, earliest)
+        chunk_count = 0
+        cursor, seen_cursors = "", set()
+        for _page in range(_MAX_PAGES_PER_LOOP):
+            params = {"time_range_field": "create_time", "time_from": time_from,
+                      "time_to": time_to, "page_size": _SHOPEE_PAGE_SIZE}
+            if cursor:
+                params["cursor"] = cursor
+            resp = _shopee_get(cfg, path, access_token, shop_id, params)
+            pages += 1
+            for entry in resp.get("order_list") or []:
+                if not isinstance(entry, dict):
+                    continue
+                chunk_count += 1
+                sn_value = entry.get("order_sn")
+                if sn_value and sn_value not in seen_sn:
+                    seen_sn.add(sn_value)
+                    entries.append(entry)
+            next_cursor = resp.get("next_cursor")
+            if not resp.get("more") or not next_cursor or next_cursor in seen_cursors:
+                break  # habis, atau cursor tidak maju (safety anti-loop)
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        chunks += 1
+        empty_streak = 0 if chunk_count else empty_streak + 1
+        if open_ended and empty_streak >= _SHOPEE_EMPTY_CHUNK_STOP:
+            break
+        time_to = time_from
+    return entries, pages, chunks
+
+
+def _fetch_shopee(store, access_token, full_history=True, days_back=None):
+    """Tarik produk/SKU + pesanan Shopee (read-only, sandbox-aware, berpagination)."""
     cfg = _shopee_cfg()
     if not cfg["partner_id"] or not cfg["partner_key"]:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -225,42 +366,25 @@ def _fetch_shopee(store, access_token):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
             detail="Shopee shop_id not available for this store; reconnect via OAuth callback first")
 
-    item_list_path = "/api/v2/product/get_item_list"
-    try:
-        # Query param wajib endpoint ini: offset=0, page_size=50,
-        # item_status="NORMAL" sebagai string biasa (bukan list JSON).
-        listing = _shopee_get(cfg, item_list_path, access_token, shop_id,
-                              {"offset": 0, "page_size": 50, "item_status": "NORMAL"})
-    except HTTPException as exc:
-        # Sandbox kadang membalas product.error_unknown untuk daftar produk.
-        # Catat warning ringkas lalu lanjutkan ke penarikan pesanan dengan
-        # products_synced=0 alih-alih menghentikan seluruh sync dengan 502.
-        if not _is_sandbox_product_error_unknown(exc, item_list_path):
-            raise
-        _warn_sandbox_product_error_unknown(item_list_path)
-        listing = {}
-    # Parser daftar item: item_ids diambil dari response.get("item", [])
-    # (item_id tiap item). Bila kosong, get_item_base_info tidak dipanggil
-    # sama sekali dan alur langsung lanjut ke get_order_list di bawah.
-    listed_items = [item for item in (listing.get("item", []) or [])
-                    if item.get("item_id") is not None]
-    item_ids = [item.get("item_id") for item in listed_items]
+    pages_fetched = 0
+    listed_items, item_pages = _shopee_list_items(cfg, access_token, shop_id)
+    pages_fetched += item_pages
     products = []
-    if item_ids:
-        # Satu panggilan batch: parameter item_id_list berupa string koma —
-        # ",".join(str(i) for i in item_ids[:50]) — bukan list Python dan
-        # bukan nama parameter lain (mis. item_id tunggal per request).
+    # Daftar kosong (termasuk degradasi sandbox): get_item_base_info dilewati.
+    for batch in _chunks(listed_items, _SHOPEE_BASE_INFO_BATCH):
+        # item_id_list: string koma, maks 50 ID per panggilan.
         base_detail = _shopee_get(cfg, "/api/v2/product/get_item_base_info", access_token,
                                   shop_id,
-                                  {"item_id_list": ",".join(str(i) for i in item_ids[:50])})
+                                  {"item_id_list": ",".join(str(i.get("item_id")) for i in batch)})
+        pages_fetched += 1
         infos_by_id = {info.get("item_id"): info
-                       for info in (base_detail.get("item_info") or [])
+                       for info in (base_detail if isinstance(base_detail, list) else (base_detail.get("item_info") or []))
                        if isinstance(info, dict) and info.get("item_id") is not None}
         models_by_item = {}
-        for model in base_detail.get("item_model") or []:
+        for model in (base_detail.get("item_model") or [] if isinstance(base_detail, dict) else []):
             if isinstance(model, dict) and model.get("item_id") is not None:
                 models_by_item.setdefault(model.get("item_id"), []).append(model)
-        for item in listed_items:
+        for item in batch:
             item_id = item.get("item_id")
             # Respons batch membawa item_id per entri. Bentuk lama
             # (satu item tanpa pembeda) dipakai sebagai fallback bila
@@ -268,10 +392,10 @@ def _fetch_shopee(store, access_token):
             info = infos_by_id.get(item_id)
             models = models_by_item.get(item_id) or []
             if info is None:
-                if not infos_by_id and len(listed_items) == 1:
-                    all_info = base_detail.get("item_info") or []
-                    info = all_info[0] if all_info else {}
-                    models = base_detail.get("item_model") or []
+                if not infos_by_id and len(batch) == 1:
+                    all_info = base_detail if isinstance(base_detail, list) else (base_detail.get("item_info") or [])
+                    info = all_info[0] if all_info and isinstance(all_info[0], dict) else {}
+                    models = base_detail.get("item_model") or [] if isinstance(base_detail, dict) else []
                 else:
                     info = {}
             base_name = _str(info.get("item_name") or item.get("item_name") or "Shopee item")
@@ -288,62 +412,57 @@ def _fetch_shopee(store, access_token):
                 stock = sum(_int(e.get("current_stock")) for e in (info.get("stock_info") or []))
                 products.append({"sku_code": _str(info.get("item_sku") or str(item_id)),
                                  "product_name": base_name, "price": base_price, "stock": stock})
-    # item_ids kosong (termasuk degradasi sandbox product.error_unknown):
-    # panggilan get_item_base_info dilewati sepenuhnya, products tetap []
-    # dan alur langsung lanjut ke penarikan pesanan di bawah.
 
-    now_ts = int(time.time())
-    # Satu panggilan get_order_list: parameter wajib time_range_field=
-    # "create_time", time_from=now-14 hari, time_to=now (Unix detik int),
-    # page_size=50. (Nama lama "time_range_type"/"update_time" tidak dipakai.)
-    order_chunk = _shopee_get(cfg, "/api/v2/order/get_order_list", access_token, shop_id,
-        {"time_range_field": "create_time",
-         "time_from": now_ts - _SHOPEE_ORDER_LOOKBACK_DAYS * 86400,
-         "time_to": now_ts, "page_size": 50})
-    order_entries = []
-    seen_order_sn = set()
-    for entry in order_chunk.get("order_list") or []:
-        if not isinstance(entry, dict):
-            continue
-        sn_value = entry.get("order_sn")
-        if sn_value and sn_value not in seen_order_sn:
-            seen_order_sn.add(sn_value)
-            order_entries.append(entry)
+    order_entries, order_pages, chunks_fetched = _shopee_list_orders(
+        cfg, access_token, shop_id, full_history, days_back)
+    pages_fetched += order_pages
+
     orders = []
-    if order_entries:
-        # Satu panggilan batch get_order_detail: order_sn_list string koma
-        # maks 50 SN pertama + field opsional item_list/total_amount/
-        # buyer_user_id. Bila order_list kosong panggilan ini dilewati
-        # sama sekali (menghindari error_param dari parameter kosong).
-        order_sns = [entry.get("order_sn") for entry in order_entries[:_MAX_ORDERS]]
-        detail = _shopee_get(cfg, "/api/v2/order/get_order_detail", access_token, shop_id,
-            {"order_sn_list": ",".join(str(s) for s in order_sns[:50]),
-             "response_optional_fields": "item_list,total_amount,buyer_username,buyer_user_id"})
-        infos_by_sn = {info.get("order_sn"): info
-                       for info in (detail.get("order_info") or [])
-                       if isinstance(info, dict) and info.get("order_sn") is not None}
-        for entry in order_entries[:_MAX_ORDERS]:
+    details_fetched = 0
+    details_failed = 0
+    # order_entries sudah unik per order_sn. get_order_detail dipecah maks 50 SN;
+    # daftar kosong -> panggilan dilewati (menghindari error_param).
+    for batch in _chunks(order_entries, _SHOPEE_DETAIL_BATCH):
+        try:
+            detail = _shopee_get(cfg, "/api/v2/order/get_order_detail", access_token, shop_id,
+                {"order_sn_list": ",".join(str(e.get("order_sn")) for e in batch),
+                 "response_optional_fields": "item_list,total_amount,buyer_username,buyer_user_id"})
+            pages_fetched += 1
+            detail_list = _order_info_list(detail)
+            infos_by_sn = {info.get("order_sn"): info
+                           for info in detail_list
+                           if isinstance(info, dict) and info.get("order_sn") is not None}
+            details_fetched += len(infos_by_sn)
+        except HTTPException as exc:
+            logger.warning("Shopee get_order_detail batch failed path=%s error=%r; skipping batch detail enrichment",
+                           "/api/v2/order/get_order_detail", str(getattr(exc, "detail", exc)))
+            infos_by_sn = {}
+            details_failed += len(batch)
+        
+        for entry in batch:
             sn = entry.get("order_sn")
             if not sn:
                 continue
             info = infos_by_sn.get(sn) or {}
-            if not infos_by_sn and len(order_entries) == 1:
+            if not infos_by_sn and len(batch) == 1 and 'detail' in locals():
                 # Bentuk lama satu pesanan tanpa pembeda order_sn.
-                all_info = detail.get("order_info") or []
-                info = all_info[0] if all_info else {}
+                all_info = _order_info_list(detail)
+                info = all_info[0] if all_info and isinstance(all_info[0], dict) else {}
             items = [{"sku_code": _str(it.get("item_sku") or it.get("model_sku") or it.get("item_id") or ""),
                       "quantity": _int(it.get("model_quantity_purchased") or it.get("quantity") or 1),
                       "unit_price": _decimal(it.get("model_discounted_price") or it.get("model_original_price"))}
                      for it in (info.get("item_list") or [])]
-            ts = _int(info.get("create_time"))
+            ts = _int(info.get("create_time") or entry.get("create_time"))
             orders.append({"order_sn": _str(info.get("order_sn") or entry.get("order_sn") or sn, 100),
-                "buyer_username": _str(info.get("buyer_username"), 100) or None,
+                "buyer_username": _str(info.get("buyer_username") or entry.get("buyer_username"), 100) or None,
                 "order_status": _str(info.get("order_status") or entry.get("order_status") or "UNKNOWN", 50),
                 "total_amount": _decimal(info.get("total_amount") or entry.get("total_amount")),
-                "shipping_fee": _decimal(info.get("seller_shipping_fee") or info.get("actual_shipping_fee")),
+                "shipping_fee": _decimal(info.get("seller_shipping_fee") or info.get("actual_shipping_fee") or entry.get("shipping_fee")),
                 "occurred_at": datetime.fromtimestamp(ts, tz=timezone.utc) if ts > 0 else datetime.now(timezone.utc),
                 "items": items})
-    return {"products": products, "orders": orders}
+    return {"products": products, "orders": orders,
+            "pages_fetched": pages_fetched, "chunks_fetched": chunks_fetched,
+            "details_fetched": details_fetched, "details_failed": details_failed}
 
 # --- TikTok Shop (Partner API v2, read-only) ----------------------------------
 _TIKTOK_OPENAPI_BASE_URL = "https://open-api.tiktokglobalshop.com"
@@ -420,7 +539,8 @@ def _tiktok_response_data(resp, path, sensitive_values):
     return data.get("data") or {}
 
 
-def _tiktok_post(cfg, path, access_token, shop_cipher, payload):
+def _tiktok_post(cfg, path, access_token, shop_cipher, payload,
+                 page_size=None, page_token=None):
     """POST search TikTok ter-sign. Header/URL berisi token & sign: tak di-log.
 
     Kontrak anti-106001 (sama seperti GET shops): payload diserialisasi
@@ -437,8 +557,11 @@ def _tiktok_post(cfg, path, access_token, shop_cipher, payload):
     """
     body_str = json.dumps(payload, separators=(",", ":"))
     body_bytes = body_str.encode("utf-8")
-    signed_params = {"app_key": cfg["app_key"], "page_size": _TIKTOK_PAGE_SIZE,
+    signed_params = {"app_key": cfg["app_key"],
+                     "page_size": str(page_size or _TIKTOK_PAGE_SIZE),
                      "shop_cipher": shop_cipher, "timestamp": str(int(time.time()))}
+    if page_token:
+        signed_params["page_token"] = str(page_token)  # ikut ter-sign
     signed_params["sign"] = _tiktok_sign(cfg, path, signed_params, body_bytes)
     headers = {"x-tts-access-token": access_token, "content-type": "application/json",
                "x-tts-shop-cipher": shop_cipher}
@@ -522,16 +645,41 @@ def _first_tiktok_shop(shops_data):
     return "", ""
 
 
-def _fetch_tiktok(store, access_token):
-    """Tarik produk/SKU + pesanan terbaru TikTok (read-only).
+def _tiktok_paginate(cfg, path, access_token, cipher, payload, list_key):
+    """Loop pagination TikTok: page_size=100, page_token=next_page_token.
+
+    Berhenti bila ``next_page_token`` kosong, token sudah pernah dipakai
+    (safety anti-loop) atau ``_TIKTOK_MAX_PAGES`` tercapai.
+    Mengembalikan (items, pages_fetched).
+    """
+    items, pages = [], 0
+    page_token, seen_tokens = None, set()
+    while pages < _TIKTOK_MAX_PAGES:
+        data = _tiktok_post(cfg, path, access_token, cipher, payload,
+                            page_size=_TIKTOK_SYNC_PAGE_SIZE, page_token=page_token)
+        pages += 1
+        items.extend(data.get(list_key) or [])
+        next_token = data.get("next_page_token")
+        if not next_token or next_token in seen_tokens or next_token == page_token:
+            break
+        seen_tokens.add(next_token)
+        page_token = next_token
+    return items, pages
+
+
+def _fetch_tiktok(store, access_token, full_history=True, days_back=None):
+    """Tarik produk/SKU + pesanan TikTok (read-only, berpagination).
 
     Bila toko belum memiliki shop_cipher (store_name masih polos
     "TikTok Shop" dari callback OAuth), cipher diambil otomatis dari
     GET /authorization/202309/shops (toko pertama), disimpan ke
-    store_name dalam format "TikTok Shop <cipher>" yang dibaca
-    _extract_shop_cipher, lalu penarikan produk/pesanan dilanjutkan.
+    store_name dengan nama toko asli dari API (bukan "TikTok Shop <cipher>").
     Bila endpoint shops tidak menghasilkan cipher yang dapat dipakai,
     sync tetap jujur skipped=True tanpa mengarang data.
+
+    Pesanan: ``days_back`` terisi -> create_time_ge = now - days_back hari;
+    ``full_history`` tanpa ``days_back`` -> TANPA batas create_time (seluruh
+    histori yang dikembalikan API); lainnya -> jendela default 30 hari.
     """
     cfg = _tiktok_cfg()
     if not cfg["app_key"] or not cfg["app_secret"]:
@@ -540,20 +688,33 @@ def _fetch_tiktok(store, access_token):
     cipher = _extract_shop_cipher(store)
     if not cipher:
         # Auto-resolve: ambil cipher + nama toko pertama yang ter-otorisasi.
-        # Nama toko TIDAK di-log (boleh memuat data toko); hanya cipher
-        # yang disimpan ke store_name agar sync berikutnya langsung punya.
+        # Gunakan nama toko asli dari API (shop.get("name") / "shop_name" /
+        # "seller_name"), JANGAN menimpa dengan "TikTok Shop <cipher>".
         # _get_tiktok_shops membaca kredensial dinamis sendiri dari env.
-        cipher, _shop_name = _first_tiktok_shop(_get_tiktok_shops(access_token))
+        cipher, shop_name = _first_tiktok_shop(_get_tiktok_shops(access_token))
         if not cipher:
-            return {"products": [], "orders": [], "skipped": True}
-        store.store_name = f"TikTok Shop {cipher}"[:255]
+            return {"products": [], "orders": [], "skipped": True,
+                    "pages_fetched": 0, "chunks_fetched": 0}
+        # Hanya set store_name jika saat ini masih placeholder (hanya "TikTok Shop"
+        # atau "TikTok Shop <cipher>"). Jika sudah berisi nama asli (non-empty &
+        # tidak berawalan "TikTok Shop "), jangan timpa.
+        current_name = (store.store_name or "").strip()
+        # Cek apakah current_name adalah placeholder: "TikTok Shop" saja atau
+        # "TikTok Shop <something>"
+        is_placeholder = (
+            current_name == "TikTok Shop"
+            or current_name.startswith("TikTok Shop ")
+        )
+        if not current_name or is_placeholder:
+            resolved_name = (shop_name or f"TikTok Shop {cipher}").strip()
+            store.store_name = resolved_name[:255]
         logger.info("TikTok shop_cipher resolved via /authorization/202309/shops store_id=%s",
                     store.id)
 
-    pdata = _tiktok_post(cfg, "/product/202309/products/search", access_token, cipher,
-                         {})  # page_size="20" ada di query ter-sign (_tiktok_post)
+    raw_products, product_pages = _tiktok_paginate(
+        cfg, "/product/202309/products/search", access_token, cipher, {}, "products")
     products = []
-    for prod in pdata.get("products") or []:
+    for prod in raw_products:
         base_name = _str(prod.get("title") or "TikTok product")
         base_price = _decimal(_tiktok_money((prod.get("price") or {}).get("sale_price")))
         skus = prod.get("skus") or []
@@ -571,11 +732,22 @@ def _fetch_tiktok(store, access_token):
                              "stock": sum(_int(e.get("available_stock")) for e in (prod.get("stock_infos") or []))})
 
     now_ts = int(time.time())
-    odata = _tiktok_post(cfg, "/order/202309/orders/search", access_token, cipher,
-                         {"create_time_ge": now_ts - _ORDER_LOOKBACK_DAYS * 86400,
-                          "create_time_lt": now_ts})  # page_size="20" di query ter-sign
-    orders = []
-    for order in odata.get("orders") or []:
+    if days_back is not None:
+        order_payload = {"create_time_ge": now_ts - int(days_back) * 86400,
+                         "create_time_lt": now_ts}
+    elif full_history:
+        order_payload = {}  # tanpa batas waktu: seluruh histori dari API
+    else:
+        order_payload = {"create_time_ge": now_ts - _ORDER_LOOKBACK_DAYS * 86400,
+                         "create_time_lt": now_ts}
+    raw_orders, order_pages = _tiktok_paginate(
+        cfg, "/order/202309/orders/search", access_token, cipher, order_payload, "orders")
+    orders, seen_order_ids = [], set()
+    for order in raw_orders:
+        order_id = _str(order.get("id") or "", 100)
+        if order_id in seen_order_ids:
+            continue
+        seen_order_ids.add(order_id)
         items = []
         for it in order.get("line_items") or []:
             unit_price = _tiktok_money(it.get("sale_price"))
@@ -586,13 +758,14 @@ def _fetch_tiktok(store, access_token):
         total = _decimal(_tiktok_money(payment.get("total_amount")))
         shipping = _decimal(_tiktok_money(payment.get("shipping_fee_seller")))
         ts = _int(order.get("create_time"))
-        orders.append({"order_sn": _str(order.get("id") or "", 100),
+        orders.append({"order_sn": order_id,
             "buyer_username": None,
             "order_status": _str(order.get("status") or "UNKNOWN", 50),
             "total_amount": total, "shipping_fee": shipping,
             "occurred_at": datetime.fromtimestamp(ts, tz=timezone.utc) if ts > 0 else datetime.now(timezone.utc),
             "items": items})
-    return {"products": products, "orders": orders, "skipped": False}
+    return {"products": products, "orders": orders, "skipped": False,
+            "pages_fetched": product_pages + order_pages, "chunks_fetched": 0}
 
 
 
@@ -646,11 +819,15 @@ def _persist_sync(db, store, fetched):
                 db.add(row)
                 db.flush()
             else:
-                row.order_status = _str(o.get("order_status"), 50)
-                row.total_amount = _decimal(o.get("total_amount"))
-                row.shipping_fee = _decimal(o.get("shipping_fee"))
+                row.order_status = _str(o.get("order_status") or row.order_status, 50)
+                if o.get("total_amount") is not None and (row.total_amount == 0 or _decimal(o.get("total_amount")) > 0):
+                    row.total_amount = _decimal(o.get("total_amount"))
+                if o.get("shipping_fee") is not None:
+                    row.shipping_fee = _decimal(o.get("shipping_fee"))
                 if o.get("buyer_username"):
                     row.buyer_username = o["buyer_username"]
+                if o.get("occurred_at"):
+                    row.occurred_at = o["occurred_at"]
             if is_new:
                 for it in o.get("items") or []:
                     sku = sku_by_code.get(_str(it.get("sku_code"), 100))
@@ -661,6 +838,19 @@ def _persist_sync(db, store, fetched):
                                      sku_id=sku.id if sku else None,
                                      quantity=max(_int(it.get("quantity")), 1),
                                      unit_price=_decimal(it.get("unit_price"))))
+            else:
+                # Perbarui order_items jika order lama kosong atau perlu di-sync ulang
+                existing_items_count = db.query(OrderItem).filter(OrderItem.order_id == row.id).count()
+                if existing_items_count == 0 and (o.get("items") or []):
+                    for it in o.get("items") or []:
+                        sku = sku_by_code.get(_str(it.get("sku_code"), 100))
+                        if sku is None:
+                            sku = db.query(ProductSKU).filter(ProductSKU.store_id == store.id,
+                                ProductSKU.sku_code == _str(it.get("sku_code"), 100)).first()
+                        db.add(OrderItem(order_id=row.id,
+                                         sku_id=sku.id if sku else None,
+                                         quantity=max(_int(it.get("quantity")), 1),
+                                         unit_price=_decimal(it.get("unit_price"))))
             order_count += 1
         except Exception as exc:
             db.rollback()
@@ -679,9 +869,16 @@ def _persist_sync(db, store, fetched):
 
 @router.post("/api/v1/stores/{store_id}/sync")
 def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
+               full_history: bool = Query(True, description="Tarik seluruh histori pesanan"),
+               days_back: Optional[int] = Query(None, ge=1, le=3650,
+                                                description="Rentang hari ke belakang; menimpa full_history"),
                db: Session = Depends(get_db)):
     """Sync baca-saja satu toko: tarik produk/order, simpan lokal, update last_sync_at.
 
+    ``days_back`` terisi -> rentang tetap itu. ``full_history=True`` tanpa
+    ``days_back`` -> seluruh histori yang tersedia dari API marketplace
+    (dengan safety cap). ``full_history=False`` tanpa ``days_back`` -> jendela
+    default lama (Shopee 14 hari, TikTok 30 hari).
     Token didekripsi hanya di memori; respons hanya berisi hitungan & status.
     """
     store = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id).first()
@@ -789,8 +986,9 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
     except Exception:
         pass
 
-    fetched = (_fetch_shopee(store, access_token) if platform == "shopee"
-               else _fetch_tiktok(store, access_token))
+    fetched = (_fetch_shopee(store, access_token, full_history, days_back)
+               if platform == "shopee"
+               else _fetch_tiktok(store, access_token, full_history, days_back))
     access_token = ""  # lepas referensi plaintext secepat mungkin
 
     sku_count, order_count = _persist_sync(db, store, fetched)
@@ -804,6 +1002,13 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
             "workspace_id": store.workspace_id,
             "products_synced": sku_count, "orders_synced": order_count,
             "skipped": bool(fetched.get("skipped")),
+            "pages_fetched": int(fetched.get("pages_fetched") or 0),
+            "chunks_fetched": int(fetched.get("chunks_fetched") or 0),
+            "details_fetched": int(fetched.get("details_fetched") or 0),
+            "details_failed": int(fetched.get("details_failed") or 0),
+            # Mode efektif: days_back terisi berarti rentang tetap (bukan full history).
+            "full_history": bool(full_history) and days_back is None,
+            "days_back": days_back,
             "last_sync_at": synced_at.isoformat()}
 
 

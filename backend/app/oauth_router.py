@@ -730,7 +730,16 @@ def tiktok_oauth_callback(
             .first()
         )
         if existing_store is not None:
-            store_name = existing_store.store_name
+            existing_name = (existing_store.store_name or "").strip()
+            is_placeholder = (
+                not existing_name
+                or existing_name == "TikTok Shop"
+                or existing_name.startswith("TikTok Shop ")
+            )
+            # Jika existing name adalah nama asli (bukan placeholder), jangan timpa.
+            # Sebaliknya jika existing name adalah placeholder tapi kita dapat store_name baru dari API (non-placeholder), gunakan itu.
+            if not is_placeholder:
+                store_name = existing_name
 
     store = _store_oauth_tokens(
         db,

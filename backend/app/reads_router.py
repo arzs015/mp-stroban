@@ -7,6 +7,7 @@
 - Tidak ada kolom token OAuth yang terekspos di respons mana pun di sini.
 """
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
@@ -43,6 +44,17 @@ def _stores_query(db: Session, workspace_id: Optional[str], store_id: Optional[s
     if store_id:
         query = query.filter(MarketplaceStore.id == store_id)
     return query.all()
+
+
+def _parse_store_ids(raw: Optional[List[str]]) -> List[str]:
+    """Normalisasi ``store_ids``: repeated param + comma-separated, trim, buang kosong, dedupe berurutan."""
+    out: List[str] = []
+    for chunk in raw or []:
+        for part in str(chunk).split(","):
+            part = part.strip()
+            if part and part not in out:
+                out.append(part)
+    return out
 
 
 @router.get("/api/v1/stores/connections")
@@ -148,22 +160,51 @@ def sku_profit(
 @router.get("/api/v1/dashboard/summary")
 def dashboard_summary(
     workspace_id: str = Query(..., description="ID workspace wajib"),
-    store_id: Optional[str] = Query(None, description="Filter store ID opsional"),
+    store_id: Optional[str] = Query(None, description="Filter store ID tunggal (backward-compatible)"),
+    store_ids: Optional[List[str]] = Query(
+        None, description="Multi-select toko: comma-separated (id1,id2) atau repeated param"),
     period: str = Query("month", description="day|week|month|year|custom"),
     start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Endpoint agregasi dashboard: GMV, total orders, total qty sold, series, by_store (Decimal NUMERIC(18,2))."""
+    """Endpoint agregasi dashboard: GMV, total orders, total qty sold, series, by_store (Decimal NUMERIC(18,2)).
+
+    Filter toko: ``store_ids`` (multi) digabung dengan ``store_id`` (tunggal).
+    Tanpa keduanya -> semua toko dalam workspace. Semua ``store_ids`` wajib
+    milik workspace aktif; ID asing -> 404 (tanpa membocorkan toko tenant lain).
+    """
     ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
     if ws is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Workspace '{workspace_id}' not found")
 
-    stores = _stores_query(db, workspace_id, store_id)
-    store_ids = [s.id for s in stores]
+    requested_ids = _parse_store_ids(store_ids)
+    if requested_ids:
+        stores = (
+            db.query(MarketplaceStore)
+            .filter(MarketplaceStore.workspace_id == workspace_id,
+                    MarketplaceStore.id.in_(requested_ids))
+            .all()
+        )
+        missing = set(requested_ids) - {s.id for s in stores}
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="store_ids not found in workspace: " + ",".join(sorted(missing)),
+            )
+        if store_id and store_id not in {s.id for s in stores}:
+            # store_id tunggal ikut digabung bila milik workspace (lenient seperti dulu).
+            stores += _stores_query(db, workspace_id, store_id)
+    else:
+        stores = _stores_query(db, workspace_id, store_id)
+    visible_ids = [s.id for s in stores]
     store_map = {s.id: s for s in stores}
 
-    now = datetime.now(timezone.utc)
+    now_utc = datetime.now(timezone.utc)
+    jakarta_tz = ZoneInfo("Asia/Jakarta")
+    now_jakarta = datetime.now(jakarta_tz)
+    now = now_jakarta  # untuk perhitungan lokal WIB
+
     p = (period or "month").strip().lower()
     
     parsed_start: Optional[datetime] = None
@@ -171,51 +212,60 @@ def dashboard_summary(
 
     if start_date:
         try:
-            parsed_start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            parsed_start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=jakarta_tz)
         except ValueError:
             pass
     if end_date:
         try:
-            parsed_end = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+            parsed_end = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=jakarta_tz)
         except ValueError:
             pass
 
     if not parsed_start or not parsed_end:
         if p == "day":
-            parsed_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now
+            parsed_start = now_jakarta.replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now_jakarta
         elif p == "week":
-            parsed_start = (now - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now
+            parsed_start = (now_jakarta - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now_jakarta
         elif p == "year":
-            parsed_start = (now - timedelta(days=365)).replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now
+            parsed_start = (now_jakarta - timedelta(days=365)).replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now_jakarta
         elif p == "custom" and parsed_start and not parsed_end:
-            parsed_end = now
+            parsed_end = now_jakarta
         elif p == "custom" and parsed_end and not parsed_start:
             parsed_start = parsed_end - timedelta(days=30)
         else:
-            parsed_start = (now - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now
+            parsed_start = (now_jakarta - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
+            parsed_end = now_jakarta
 
     if parsed_start and not parsed_end:
-        parsed_end = now
+        parsed_end = now_jakarta
     if parsed_end and not parsed_start:
         parsed_start = parsed_end - timedelta(days=30)
 
     orders_query = db.query(Order)
-    if store_ids:
-        orders_query = orders_query.filter(Order.store_id.in_(store_ids))
+    if visible_ids:
+        orders_query = orders_query.filter(Order.store_id.in_(visible_ids))
     else:
         orders_query = orders_query.filter(False)
 
     if parsed_start:
-        orders_query = orders_query.filter(Order.occurred_at >= parsed_start)
+        orders_query = orders_query.filter(Order.occurred_at >= parsed_start.astimezone(timezone.utc))
     if parsed_end:
-        orders_query = orders_query.filter(Order.occurred_at <= parsed_end)
+        orders_query = orders_query.filter(Order.occurred_at <= parsed_end.astimezone(timezone.utc))
 
     orders = orders_query.all()
-    order_ids = [o.id for o in orders]
+    valid_orders = []
+    cancelled_orders_count = 0
+    for o in orders:
+        st_upper = (o.order_status or "").upper()
+        if st_upper in ("CANCELLED", "IN_CANCEL"):
+            cancelled_orders_count += 1
+        else:
+            valid_orders.append(o)
+
+    order_ids = [o.id for o in valid_orders]
 
     items = []
     if order_ids:
@@ -227,7 +277,7 @@ def dashboard_summary(
         qty_by_order[oid] = qty_by_order.get(oid, 0) + max(int(it.quantity or 0), 1)
 
     total_gmv = Decimal("0.00")
-    total_orders_count = len(orders)
+    total_orders_count = len(valid_orders)
     total_qty_sold = 0
 
     store_stats: Dict[str, Dict[str, Any]] = {
@@ -239,12 +289,12 @@ def dashboard_summary(
             "total_orders": 0,
             "total_qty_sold": 0,
         }
-        for sid in store_ids
+        for sid in visible_ids
     }
 
     series_map: Dict[str, Dict[str, Any]] = {}
 
-    for o in orders:
+    for o in valid_orders:
         amt = Decimal(str(o.total_amount or 0))
         total_gmv += amt
         oid = str(o.id)
@@ -258,7 +308,12 @@ def dashboard_summary(
             store_stats[sid]["total_qty_sold"] += q
 
         occurred = o.occurred_at
-        day_key = occurred.strftime("%Y-%m-%d") if occurred else now.strftime("%Y-%m-%d")
+        if occurred:
+            # Konversi occurred_at (UTC/aware) ke tanggal WIB (Asia/Jakarta)
+            occurred_wib = occurred.astimezone(jakarta_tz)
+            day_key = occurred_wib.strftime("%Y-%m-%d")
+        else:
+            day_key = now_jakarta.strftime("%Y-%m-%d")
 
         if day_key not in series_map:
             series_map[day_key] = {"date": day_key, "gmv": Decimal("0.00"), "total_orders": 0, "total_qty_sold": 0}
@@ -272,6 +327,7 @@ def dashboard_summary(
     return {
         "gmv": _num(total_gmv),
         "total_orders": total_orders_count,
+        "cancelled_orders": cancelled_orders_count,
         "total_qty_sold": total_qty_sold,
         "series": sorted_series,
         "by_store": by_store_list,

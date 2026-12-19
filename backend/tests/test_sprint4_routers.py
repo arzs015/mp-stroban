@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import uuid
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 
 import pytest
@@ -463,6 +464,9 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
     # Seed orders & items for dashboard summary testing with Decimal precision & occurred_at
     from app.models import Order, OrderItem
     now_utc = datetime.now(timezone.utc)
+    jakarta_tz = ZoneInfo("Asia/Jakarta")
+    now_jakarta = datetime.now(jakarta_tz)
+    occurred_val = now_jakarta.astimezone(timezone.utc)
     ord1 = Order(
         store_id=store_id_shopee,
         order_sn=f"ORD-S8-01-{uuid.uuid4()}",
@@ -471,7 +475,7 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
         shipping_fee=Decimal("15000.00"),
         currency="IDR",
         timezone="Asia/Jakarta",
-        occurred_at=now_utc,
+        occurred_at=occurred_val,
     )
     db.add(ord1)
     db.flush()
@@ -485,7 +489,7 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
         shipping_fee=Decimal("20000.00"),
         currency="IDR",
         timezone="Asia/Jakarta",
-        occurred_at=now_utc,
+        occurred_at=occurred_val,
     )
     db.add(ord2)
     db.flush()
