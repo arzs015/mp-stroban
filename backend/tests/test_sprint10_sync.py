@@ -112,6 +112,48 @@ def test_shopee_webhook_invalid_signature(monkeypatch):
     )
     assert r.status_code == 401
 
+
+
+def test_shopee_push_webhook_verification_and_test_push(monkeypatch):
+    import hmac
+    import hashlib
+    key = "push-secret-key"
+    monkeypatch.setenv("SHOPEE_PUSH_PARTNER_KEY", key)
+    monkeypatch.setenv("SHOPEE_PARTNER_ID", "12345")
+    monkeypatch.setenv("SHOPEE_PUSH_CALLBACK_URL", "http://testserver/api/v1/webhooks/shopee")
+
+    body = b'{"code":0,"msg":"success"}'
+    callback_url = "http://testserver/api/v1/webhooks/shopee"
+    base_string = f"{callback_url}|{{\"code\":0,\"msg\":\"success\"}}"
+    sig = hmac.new(key.encode(), base_string.encode(), hashlib.sha256).hexdigest()
+
+    # (a) Verifikasi Shopee test push dengan SHOPEE_PUSH_PARTNER_KEY -> 200
+    r = client.post(
+        "/api/v1/webhooks/shopee",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"SHA256 12345.{sig}",
+            "Host": "testserver",
+        },
+    )
+    assert r.status_code == 200
+    data = r.json()
+    assert data["status"] == "ok"
+    assert data["signature_verified"] is True
+
+    # (b) Signature invalid -> 401
+    r_bad = client.post(
+        "/api/v1/webhooks/shopee",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "SHA256 12345.invalid",
+            "Host": "testserver",
+        },
+    )
+    assert r_bad.status_code == 401
+
 def test_tiktok_store_name_preservation(monkeypatch):
     ws_id, store_id = _make_store(platform="tiktok", store_name="Stroban")
     db = TestingSessionLocal()
