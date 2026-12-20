@@ -1,6 +1,24 @@
 - **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
 - **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
 - **Selesai Dikerjakan**:
+  - Memperbarui filter periode dan tampilan grafik di `frontend/stroban-ui/src/components/dashboard/dashboard-summary-view.tsx` serta `src/lib/api.ts` dan i18n (`id`, `en`, `zh`):
+    1. **Opsi Filter Periode Baru**: Menambahkan opsi **Hari Ini** (`today`), **7 Hari Terakhir** (`last7`), **30 Hari Terakhir** (`last30`), **Bulan** (`month_pick` dengan `<input type="month">`), **Tahun** (`year_pick` dengan dropdown pilihan tahun), dan **Custom** (`custom`).
+    2. **Grafik Tren Adaptif & Kolom Pesanan Toko**:
+       - Mengarahkan parameter periode dan rentang tanggal ke backend dengan akurat.
+       - Memperbaiki pemetaan kolom **Pesanan** pada tabel **Performa per Toko** (`byStore`) agar membaca field `total_orders` / `totalOrders` / `orders` dari response backend dengan benar (tanpa nilai `0`).
+    3. **Lokalisasi i18n (`id`, `en`, `zh`)**: Menambahkan key `periods` (`today`, `last7`, `last30`, `month_pick`, `year_pick`, `custom`) di semua file i18n.
+    4. **Verifikasi Build**: Berhasil memverifikasi dengan `npx tsc --noEmit` dan `npm run build` di `frontend/stroban-ui` tanpa error.
+- **Kontrak Aktif**:
+  - Filter periode dan tampilan ringkasan dashboard frontend terhubung secara mulus dengan endpoint agregasi backend `GET /api/v1/dashboard/summary`.
+- **Tugas Berikutnya**:
+  - Menyerahkan hasil verifikasi kepada QA & Tester.
+- **Risiko / Approval Gate**:
+  - Perubahan frontend berdiri di atas API backend yang sudah stabil.
+
+
+- **Agent Pengirim & Provider**: UI & PROMPT / Groq & Gemini
+- **Agent Penerima & Provider Berikutnya**: QA & TESTER / Groq & Gemini
+- **Selesai Dikerjakan**:
   - Menyelesaikan 4 penyempurnaan UI di `frontend/stroban-ui` (branding: Stroban, i18n `id`, `en`, `zh`, tanpa menyentuh backend):
     1. **Tombol "Sinkronkan Semua" (`StoreConnections`)**:
        - Menambahkan tombol **"Sinkronkan Semua"** (atau "Sync All") di sebelah tombol tambah toko (aktif jika ada >= 1 toko terhubung).
