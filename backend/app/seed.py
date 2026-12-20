@@ -1,6 +1,6 @@
 import os
 import uuid
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 from decimal import Decimal
 from sqlalchemy.orm import Session
 from .database import SessionLocal, engine, Base
@@ -11,156 +11,118 @@ from .models import (
 )
 from .utils import encrypt_token
 
+def ensure_reviewer_demo_workspace(db: Session) -> str:
+    """Membuat atau memastikan keberadaan 1 workspace terpisah khusus reviewer
+    ('Stroban Demo Workspace') dengan data fiktif/dummy yang aman.
+    Mengembalikan workspace_id (string UUID).
+    """
+    ws_name = "Stroban Demo Workspace"
+    ws = db.query(Workspace).filter(Workspace.name == ws_name).first()
+    if ws:
+        return str(ws.id)
+
+    print("Creating Stroban Demo Workspace for reviewer...")
+    ws = Workspace(name=ws_name)
+    db.add(ws)
+    db.flush()
+
+    shopee_demo = MarketplaceStore(
+        workspace_id=ws.id, platform="shopee", store_name="Stroban Demo Shopee",
+        shop_id=888881, encrypted_access_token=encrypt_token("demo_shp_acc"),
+        encrypted_refresh_token=encrypt_token("demo_shp_ref"),
+        token_expires_at=datetime.now(timezone.utc) + timedelta(days=30), is_active=True
+    )
+    tiktok_demo = MarketplaceStore(
+        workspace_id=ws.id, platform="tiktok", store_name="Stroban Demo TikTok",
+        shop_id=888882, encrypted_access_token=encrypt_token("demo_tt_acc"),
+        encrypted_refresh_token=encrypt_token("demo_tt_ref"),
+        token_expires_at=datetime.now(timezone.utc) + timedelta(days=30), is_active=True
+    )
+    db.add_all([shopee_demo, tiktok_demo])
+    db.flush()
+
+    sku_shp_1 = ProductSKU(
+        store_id=shopee_demo.id, sku_code="DEMO-SHP-01", product_name="Demo Hoodie",
+        cogs=Decimal("95000.00"), current_price=Decimal("220000.00"), current_stock=120
+    )
+    sku_shp_2 = ProductSKU(
+        store_id=shopee_demo.id, sku_code="DEMO-SHP-02", product_name="Demo T-Shirt",
+        cogs=Decimal("40000.00"), current_price=Decimal("99000.00"), current_stock=250
+    )
+    sku_tt_1 = ProductSKU(
+        store_id=tiktok_demo.id, sku_code="DEMO-TT-01", product_name="Demo Tote",
+        cogs=Decimal("28000.00"), current_price=Decimal("79000.00"), current_stock=400
+    )
+    db.add_all([sku_shp_1, sku_shp_2, sku_tt_1])
+    db.flush()
+
+    now = datetime.now(timezone.utc)
+    for i in range(1, 15):
+        order = Order(
+            store_id=shopee_demo.id, order_sn=f"DEMOSHP{i:04d}", buyer_username=f"buyer_{i}",
+            order_status="COMPLETED" if i != 5 else "CANCELLED",
+            total_amount=Decimal("220000.00"), shipping_fee=Decimal("15000.00"),
+            currency="IDR", timezone="Asia/Jakarta", occurred_at=now - timedelta(days=i)
+        )
+        db.add(order)
+        db.flush()
+        db.add(OrderItem(
+            order_id=order.id, sku_id=sku_shp_1.id, quantity=1, unit_price=Decimal("220000.00"),
+            commission_fee=Decimal("11000.00"), service_fee=Decimal("1000.00"), affiliate_commission=Decimal("8800.00")
+        ))
+        if i == 3:
+            db.add(ReturnRefund(
+                order_id=order.id, refund_amount=Decimal("220000.00"), reason="Wrong size",
+                status="APPROVED", occurred_at=now - timedelta(days=2)
+            ))
+
+    for i in range(1, 8):
+        order = Order(
+            store_id=tiktok_demo.id, order_sn=f"DEMOTT{i:04d}", buyer_username=f"tt_buyer_{i}",
+            order_status="COMPLETED", total_amount=Decimal("79000.00"), shipping_fee=Decimal("10000.00"),
+            currency="IDR", timezone="Asia/Jakarta", occurred_at=now - timedelta(days=i)
+        )
+        db.add(order)
+        db.flush()
+        db.add(OrderItem(
+            order_id=order.id, sku_id=sku_tt_1.id, quantity=1, unit_price=Decimal("79000.00"),
+            commission_fee=Decimal("3950.00"), service_fee=Decimal("1000.00"), affiliate_commission=Decimal("3950.00")
+        ))
+
+    db.add(AdCampaignDaily(
+        store_id=shopee_demo.id, campaign_name="Demo Ad Shopee", spend=Decimal("50000.00"),
+        impressions=5000, clicks=250, conversions=10, gmv=Decimal("2200000.00"), report_date=date.today()
+    ))
+    db.add(ApprovalAction(
+        workspace_id=ws.id, store_id=shopee_demo.id, action_type="update_price",
+        payload_before={"sku_code": "DEMO-SHP-01", "price": 220000.00},
+        payload_after={"sku_code": "DEMO-SHP-01", "price": 230000.00},
+        status="pending_approval", idempotency_key="demo_approval_key_1"
+    ))
+    db.commit()
+    print("Stroban Demo Workspace created successfully.")
+    return str(ws.id)
+
 def seed_database():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
-        # Check if already seeded
         existing_ws = db.query(Workspace).filter(Workspace.name == "Demo Multi-Store Workspace").first()
-        if existing_ws:
-            print("Database already seeded.")
-            return
+        if not existing_ws:
+            ws = Workspace(name="Demo Multi-Store Workspace")
+            db.add(ws)
+            db.flush()
+            shopee_store = MarketplaceStore(
+                workspace_id=ws.id, platform="shopee", store_name="Stroban Official Shopee",
+                encrypted_access_token=encrypt_token("shopee_mock_access_token_xyz"),
+                encrypted_refresh_token=encrypt_token("shopee_mock_refresh_token_xyz"),
+                token_expires_at=datetime.now(timezone.utc), is_active=True
+            )
+            db.add(shopee_store)
+            db.flush()
+            db.commit()
 
-        print("Seeding demo data for Shopee & TikTok Shop...")
-        ws = Workspace(name="Demo Multi-Store Workspace")
-        db.add(ws)
-        db.flush()
-
-        # Shopee Store
-        shopee_store = MarketplaceStore(
-            workspace_id=ws.id,
-            platform="shopee",
-            store_name="Stroban Official Shopee",
-            encrypted_access_token=encrypt_token("shopee_mock_access_token_xyz"),
-            encrypted_refresh_token=encrypt_token("shopee_mock_refresh_token_xyz"),
-            token_expires_at=datetime.now(timezone.utc),
-            is_active=True
-        )
-        db.add(shopee_store)
-
-        # TikTok Shop Store
-        tiktok_store = MarketplaceStore(
-            workspace_id=ws.id,
-            platform="tiktok",
-            store_name="Stroban TikTok Shop",
-            encrypted_access_token=encrypt_token("tiktok_mock_access_token_xyz"),
-            encrypted_refresh_token=encrypt_token("tiktok_mock_refresh_token_xyz"),
-            token_expires_at=datetime.now(timezone.utc),
-            is_active=True
-        )
-        db.add(tiktok_store)
-        db.flush()
-
-        # SKUs for Shopee
-        sku_shopee_1 = ProductSKU(
-            store_id=shopee_store.id,
-            sku_code="STR-SHP-01",
-            product_name="Stroban Premium Hoodie Black",
-            cogs=Decimal("120000.00"),
-            current_price=Decimal("250000.00"),
-            current_stock=150
-        )
-        sku_shopee_2 = ProductSKU(
-            store_id=shopee_store.id,
-            sku_code="STR-SHP-02",
-            product_name="Stroban Oversized T-Shirt White",
-            cogs=Decimal("50000.00"),
-            current_price=Decimal("120000.00"),
-            current_stock=300
-        )
-        db.add_all([sku_shopee_1, sku_shopee_2])
-
-        # SKUs for TikTok
-        sku_tiktok_1 = ProductSKU(
-            store_id=tiktok_store.id,
-            sku_code="STR-TT-01",
-            product_name="Stroban Canvas Tote Bag",
-            cogs=Decimal("35000.00"),
-            current_price=Decimal("89000.00"),
-            current_stock=500
-        )
-        db.add(sku_tiktok_1)
-        db.flush()
-
-        # Orders & Items for Shopee
-        order_shp_1 = Order(
-            store_id=shopee_store.id,
-            order_sn="SHP202612140001",
-            buyer_username="buyer_joko_99",
-            order_status="COMPLETED",
-            total_amount=Decimal("250000.00"),
-            shipping_fee=Decimal("15000.00"),
-            currency="IDR",
-            timezone="Asia/Jakarta",
-            occurred_at=datetime.now(timezone.utc)
-        )
-        db.add(order_shp_1)
-        db.flush()
-
-        item_shp_1 = OrderItem(
-            order_id=order_shp_1.id,
-            sku_id=sku_shopee_1.id,
-            quantity=1,
-            unit_price=Decimal("250000.00"),
-            commission_fee=Decimal("12500.00"),
-            service_fee=Decimal("2500.00"),
-            affiliate_commission=Decimal("10000.00")
-        )
-        db.add(item_shp_1)
-
-        # Ad campaign for Shopee
-        ad_shp = AdCampaignDaily(
-            store_id=shopee_store.id,
-            campaign_name="Shopee Flash Sale Hoodie",
-            spend=Decimal("50000.00"),
-            impressions=5000,
-            clicks=250,
-            conversions=10,
-            gmv=Decimal("2500000.00"),
-            report_date=date.today()
-        )
-        db.add(ad_shp)
-
-        # TikTok Order & Item
-        order_tt_1 = Order(
-            store_id=tiktok_store.id,
-            order_sn="TT202612140001",
-            buyer_username="siti_tiktok_livestream",
-            order_status="COMPLETED",
-            total_amount=Decimal("89000.00"),
-            shipping_fee=Decimal("10000.00"),
-            currency="IDR",
-            timezone="Asia/Jakarta",
-            occurred_at=datetime.now(timezone.utc)
-        )
-        db.add(order_tt_1)
-        db.flush()
-
-        item_tt_1 = OrderItem(
-            order_id=order_tt_1.id,
-            sku_id=sku_tiktok_1.id,
-            quantity=1,
-            unit_price=Decimal("89000.00"),
-            commission_fee=Decimal("4450.00"),
-            service_fee=Decimal("1000.00"),
-            affiliate_commission=Decimal("5000.00")
-        )
-        db.add(item_tt_1)
-
-        ad_tt = AdCampaignDaily(
-            store_id=tiktok_store.id,
-            campaign_name="TikTok GMV Max Tote Bag",
-            spend=Decimal("20000.00"),
-            impressions=2000,
-            clicks=120,
-            conversions=5,
-            gmv=Decimal("445000.00"),
-            report_date=date.today()
-        )
-        db.add(ad_tt)
-
-        db.commit()
-        print("Seeding completed successfully.")
+        ensure_reviewer_demo_workspace(db)
     except Exception as e:
         db.rollback()
         print(f"Error seeding database: {e}")
@@ -170,3 +132,4 @@ def seed_database():
 
 if __name__ == "__main__":
     seed_database()
+
