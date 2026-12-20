@@ -1,3 +1,5 @@
+import os
+import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -7,6 +9,8 @@ from dotenv import load_dotenv
 # enkripsi token, router membaca kredensial partner). override=False agar
 # nilai yang sudah disetel shell/CI SELALU menang atas file .env.
 load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
+
+import asyncio
 
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -25,14 +29,26 @@ from .models import ApprovalAction
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: buat tabel yang belum ada pada database yang dipakai.
-
-    `create_all` bersifat idempotent — tabel yang sudah ada dibiarkan,
-    sehingga database SQLite lokal baru (mis. stroban_dev.db) langsung
-    siap dipakai tanpa langkah pembuatan tabel manual.
-    """
+    """Startup: buat tabel yang belum ada pada database, serta jalankan background auto-sync loop."""
     Base.metadata.create_all(bind=engine)
+    
+    # Jalankan background auto-sync task
+    sync_task = None
+    if os.getenv("AUTO_SYNC_ENABLED", "true").lower() not in ("false", "0", "no") and not ("pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST")):
+        try:
+            sync_task = asyncio.create_task(run_incremental_auto_sync_loop())
+        except Exception as e:
+            pass
+
     yield
+
+    if sync_task is not None:
+        sync_task.cancel()
+        try:
+            await sync_task
+        except asyncio.CancelledError:
+            pass
+
 
 
 app = FastAPI(
@@ -44,10 +60,35 @@ app = FastAPI(
 )
 
 # Frontend (Dyad/Vite) berjalan di origin berbeda saat pengembangan lokal.
+# Mengambil allowed origins dari env ALLOWED_ORIGINS (dipisah koma) dan FRONTEND_URL,
+# serta menyertakan https://stroban-ui.vercel.app dan http://localhost:8080 secara default.
+raw_allowed_origins = os.getenv("ALLOWED_ORIGINS", "")
+frontend_env_url = os.getenv("FRONTEND_URL", "")
+
+default_origins = [
+    "https://stroban-ui.vercel.app",
+    "http://localhost:8080",
+    "http://localhost:3000",
+    "http://127.0.0.1:8080",
+    "http://127.0.0.1:3000",
+]
+
+origins_set = set(default_origins)
+if frontend_env_url:
+    origins_set.add(frontend_env_url.strip().rstrip("/"))
+
+if raw_allowed_origins:
+    for origin in raw_allowed_origins.split(","):
+        clean_origin = origin.strip().rstrip("/")
+        if clean_origin:
+            origins_set.add(clean_origin)
+
+allowed_origins_list = list(origins_set)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
+    allow_origins=allowed_origins_list,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -110,13 +151,15 @@ def health_check():
 from .approvals_router import router as approvals_router  # noqa: E402
 from .assistant_router import router as assistant_router  # noqa: E402
 from .oauth_router import router as oauth_router  # noqa: E402
+from .auth_router import router as auth_router  # noqa: E402
 from .reads_router import router as reads_router  # noqa: E402
-from .sync_router import router as sync_router  # noqa: E402
+from .sync_router import router as sync_router, run_incremental_auto_sync_loop  # noqa: E402
 from .webhooks_router import router as webhooks_router  # noqa: E402
 from .mcp.router import router as mcp_router  # noqa: E402
 from .products_router import router as products_router  # noqa: E402
 
 app.include_router(oauth_router)
+app.include_router(auth_router)
 app.include_router(webhooks_router)
 app.include_router(approvals_router)
 app.include_router(reads_router)

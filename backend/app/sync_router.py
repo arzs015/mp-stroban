@@ -22,6 +22,9 @@ from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
+import asyncio
+from .database import get_db, SessionLocal
+
 
 from .database import get_db
 from .models import (
@@ -49,6 +52,99 @@ from .utils import decrypt_token, encrypt_token
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["sync"])
+
+# --- Auto-Sync Background Scheduler state ---
+_auto_sync_state = {
+    "enabled": True,
+    "interval_seconds": 900,
+    "last_auto_sync_at": None,
+    "last_error": None,
+    "running": False,
+}
+
+async def run_incremental_auto_sync_loop():
+    """Background asyncio loop untuk auto-sync inkremental setiap 15 menit."""
+    if os.getenv("AUTO_SYNC_ENABLED", "true").lower() in ("false", "0", "no"):
+        _auto_sync_state["enabled"] = False
+        return
+    if "pytest" in os.modules or os.getenv("PYTEST_CURRENT_TEST"):
+        _auto_sync_state["enabled"] = False
+        return
+
+    interval = int(os.getenv("AUTO_SYNC_INTERVAL_SECONDS", "900"))
+    _auto_sync_state["interval_seconds"] = interval
+    _auto_sync_state["enabled"] = True
+
+    await asyncio.sleep(5)
+    while True:
+        try:
+            _auto_sync_state["running"] = True
+            db = SessionLocal()
+            try:
+                stores = db.query(MarketplaceStore).filter(MarketplaceStore.is_active == True).all()
+                for store in stores:
+                    try:
+                        platform = (store.platform or "").lower()
+                        if platform not in ("shopee", "tiktok") or not store.encrypted_access_token:
+                            continue
+                        _execute_store_sync_internal(db, store, full_history=False, days_back=1)
+                    except Exception as store_exc:
+                        logger.warning("Auto-sync failed for store_id=%s: %r", getattr(store, "id", "?"), store_exc)
+                _auto_sync_state["last_auto_sync_at"] = datetime.now(timezone.utc).isoformat()
+                _auto_sync_state["last_error"] = None
+            except Exception as db_exc:
+                _auto_sync_state["last_error"] = str(db_exc)
+            finally:
+                db.close()
+        except Exception as loop_exc:
+            _auto_sync_state["last_error"] = str(loop_exc)
+        finally:
+            _auto_sync_state["running"] = False
+        await asyncio.sleep(interval)
+
+
+def _execute_store_sync_internal(db: Session, store: MarketplaceStore, full_history: bool = False, days_back: int = 1):
+    platform = (store.platform or "").lower()
+    try:
+        access_token = decrypt_token(store.encrypted_access_token)
+    except Exception:
+        return
+    now_utc = datetime.now(timezone.utc)
+    exp_aware = store.token_expires_at
+    if exp_aware and exp_aware.tzinfo is None:
+        exp_aware = exp_aware.replace(tzinfo=timezone.utc)
+    if not exp_aware or exp_aware <= now_utc + timedelta(minutes=10):
+        try:
+            refresh_plain = decrypt_token(store.encrypted_refresh_token)
+        except Exception:
+            refresh_plain = ""
+        if refresh_plain:
+            try:
+                if platform == "shopee":
+                    shop_id = _extract_shop_id(store)
+                    if shop_id:
+                        rdata = _refresh_shopee_token(refresh_plain, shop_id)
+                        access_token = rdata.get("access_token") or access_token
+                        store.encrypted_access_token = encrypt_token(access_token)
+                        store.encrypted_refresh_token = encrypt_token(rdata.get("refresh_token") or refresh_plain)
+                        store.token_expires_at = _shopee_expires_at(rdata)
+                        db.commit()
+                else:
+                    rdata = _refresh_tiktok_token(refresh_plain)
+                    access_token = rdata.get("access_token") or access_token
+                    store.encrypted_access_token = encrypt_token(access_token)
+                    store.encrypted_refresh_token = encrypt_token(rdata.get("refresh_token") or refresh_plain)
+                    store.token_expires_at = _tiktok_expires_at(rdata)
+                    db.commit()
+            except Exception:
+                db.rollback()
+
+    fetched = (_fetch_shopee(store, access_token, full_history=full_history, days_back=days_back)
+               if platform == "shopee"
+               else _fetch_tiktok(store, access_token, full_history=full_history, days_back=days_back))
+    _persist_sync(db, store, fetched)
+    store.last_sync_at = datetime.now(timezone.utc)
+    db.commit()
 
 _ORDER_LOOKBACK_DAYS = 30  # TikTok: jendela default bila full_history=False & days_back kosong
 _SHOPEE_ORDER_LOOKBACK_DAYS = 14  # Shopee: jendela default (satu chunk) bila full_history=False
@@ -1010,6 +1106,18 @@ def sync_store(store_id: str, workspace_id: Optional[str] = Query(None),
             "full_history": bool(full_history) and days_back is None,
             "days_back": days_back,
             "last_sync_at": synced_at.isoformat()}
+
+@router.get("/api/v1/sync/status")
+def get_sync_status() -> Dict[str, Any]:
+    """Kembalikan status auto-sync background (enabled, interval_seconds, last_auto_sync_at, last_error, running)."""
+    return {
+        "success": True,
+        "enabled": _auto_sync_state.get("enabled", False),
+        "interval_seconds": _auto_sync_state.get("interval_seconds", 900),
+        "last_auto_sync_at": _auto_sync_state.get("last_auto_sync_at"),
+        "last_error": _auto_sync_state.get("last_error"),
+        "running": _auto_sync_state.get("running", False),
+    }
 
 
 @router.delete("/api/v1/stores/{store_id}")
