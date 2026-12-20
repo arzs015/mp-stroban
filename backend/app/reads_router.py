@@ -163,7 +163,9 @@ def dashboard_summary(
     store_id: Optional[str] = Query(None, description="Filter store ID tunggal (backward-compatible)"),
     store_ids: Optional[List[str]] = Query(
         None, description="Multi-select toko: comma-separated (id1,id2) atau repeated param"),
-    period: str = Query("month", description="day|week|month|year|custom"),
+    period: str = Query("month", description="today|day|week|last7|last30|month|year|custom"),
+    year: Optional[int] = Query(None, description="Tahun pilihan jika period=year"),
+    granularity: Optional[str] = Query(None, description="day|month"),
     start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     db: Session = Depends(get_db),
@@ -200,49 +202,92 @@ def dashboard_summary(
     visible_ids = [s.id for s in stores]
     store_map = {s.id: s for s in stores}
 
-    now_utc = datetime.now(timezone.utc)
     jakarta_tz = ZoneInfo("Asia/Jakarta")
     now_jakarta = datetime.now(jakarta_tz)
-    now = now_jakarta  # untuk perhitungan lokal WIB
-
     p = (period or "month").strip().lower()
     
     parsed_start: Optional[datetime] = None
     parsed_end: Optional[datetime] = None
 
+    # Handle explicit start_date / end_date or period logic in Asia/Jakarta (WIB)
     if start_date:
         try:
-            parsed_start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=jakarta_tz)
+            parsed_start = datetime.strptime(start_date.strip(), "%Y-%m-%d").replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=jakarta_tz)
         except ValueError:
             pass
     if end_date:
         try:
-            parsed_end = datetime.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59, tzinfo=jakarta_tz)
+            parsed_end = datetime.strptime(end_date.strip(), "%Y-%m-%d").replace(hour=23, minute=59, second=59, microsecond=999999, tzinfo=jakarta_tz)
         except ValueError:
             pass
 
-    if not parsed_start or not parsed_end:
-        if p == "day":
+    # Period rules in WIB
+    if p in ("today", "day"):
+        if not parsed_start:
             parsed_start = now_jakarta.replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now_jakarta
-        elif p == "week":
-            parsed_start = (now_jakarta - timedelta(days=7)).replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now_jakarta
-        elif p == "year":
-            parsed_start = (now_jakarta - timedelta(days=365)).replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now_jakarta
-        elif p == "custom" and parsed_start and not parsed_end:
-            parsed_end = now_jakarta
-        elif p == "custom" and parsed_end and not parsed_start:
+        if not parsed_end:
+            parsed_end = now_jakarta.replace(hour=23, minute=59, second=59, microsecond=999999)
+    elif p in ("last7", "week"):
+        if not parsed_start:
+            parsed_start = (now_jakarta - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if not parsed_end:
+            parsed_end = now_jakarta.replace(hour=23, minute=59, second=59, microsecond=999999)
+    elif p == "last30":
+        if not parsed_start:
+            parsed_start = (now_jakarta - timedelta(days=29)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if not parsed_end:
+            parsed_end = now_jakarta.replace(hour=23, minute=59, second=59, microsecond=999999)
+    elif p == "year":
+        target_year = year or now_jakarta.year
+        if start_date and len(start_date.strip()) == 4:
+            try:
+                target_year = int(start_date.strip())
+            except ValueError:
+                pass
+        elif start_date and len(start_date.strip()) >= 4:
+            try:
+                target_year = int(start_date.strip()[:4])
+            except ValueError:
+                pass
+        if not parsed_start:
+            parsed_start = datetime(target_year, 1, 1, 0, 0, 0, tzinfo=jakarta_tz)
+        if not parsed_end:
+            parsed_end = datetime(target_year, 12, 31, 23, 59, 59, 999999, tzinfo=jakarta_tz)
+    elif p == "month":
+        if not parsed_start and not parsed_end:
+            # current month start and end in WIB
+            parsed_start = now_jakarta.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            # last day of current month
+            if now_jakarta.month == 12:
+                next_month = datetime(now_jakarta.year + 1, 1, 1, tzinfo=jakarta_tz)
+            else:
+                next_month = datetime(now_jakarta.year, now_jakarta.month + 1, 1, tzinfo=jakarta_tz)
+            parsed_end = next_month - timedelta(microseconds=1)
+        elif parsed_start and not parsed_end:
+            # if start_date given for month, use entire month or up to end of that month
+            if not end_date:
+                if parsed_start.month == 12:
+                    next_month = datetime(parsed_start.year + 1, 1, 1, tzinfo=jakarta_tz)
+                else:
+                    next_month = datetime(parsed_start.year, parsed_start.month + 1, 1, tzinfo=jakarta_tz)
+                parsed_end = next_month - timedelta(microseconds=1)
+            else:
+                parsed_end = parsed_start.replace(hour=23, minute=59, second=59, microsecond=999999)
+        elif parsed_end and not parsed_start:
+            parsed_start = parsed_end.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif p == "custom":
+        if parsed_start and not parsed_end:
+            parsed_end = now_jakarta.replace(hour=23, minute=59, second=59, microsecond=999999)
+        elif parsed_end and not parsed_start:
             parsed_start = parsed_end - timedelta(days=30)
-        else:
+        elif not parsed_start and not parsed_end:
             parsed_start = (now_jakarta - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
-            parsed_end = now_jakarta
-
-    if parsed_start and not parsed_end:
-        parsed_end = now_jakarta
-    if parsed_end and not parsed_start:
-        parsed_start = parsed_end - timedelta(days=30)
+            parsed_end = now_jakarta.replace(hour=23, minute=59, second=59, microsecond=999999)
+    else:
+        if not parsed_start:
+            parsed_start = (now_jakarta - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if not parsed_end:
+            parsed_end = now_jakarta.replace(hour=23, minute=59, second=59, microsecond=999999)
 
     orders_query = db.query(Order)
     if visible_ids:
@@ -287,12 +332,32 @@ def dashboard_summary(
             "platform": store_map[sid].platform,
             "gmv": Decimal("0.00"),
             "total_orders": 0,
+            "cancelled_orders": 0,
             "total_qty_sold": 0,
         }
         for sid in visible_ids
     }
 
+    # Count cancelled orders per store as well
+    for o in orders:
+        st_upper = (o.order_status or "").upper()
+        sid = str(o.store_id)
+        if st_upper in ("CANCELLED", "IN_CANCEL"):
+            if sid in store_stats:
+                store_stats[sid]["cancelled_orders"] += 1
+
     series_map: Dict[str, Dict[str, Any]] = {}
+
+    # Group by month (YYYY-MM) when period=year or granularity=month; else by date (YYYY-MM-DD)
+    is_year_period = (p == "year")
+    is_month_granularity = is_year_period or (granularity is not None and str(granularity).strip().lower() == "month")
+
+    # If period == year, pre-populate series map with all 12 months (YYYY-01 to YYYY-12)
+    if is_year_period and parsed_start:
+        target_year = parsed_start.year
+        for m in range(1, 13):
+            month_key = f"{target_year}-{m:02d}"
+            series_map[month_key] = {"date": month_key, "gmv": Decimal("0.00"), "total_orders": 0, "total_qty_sold": 0}
 
     for o in valid_orders:
         amt = Decimal(str(o.total_amount or 0))
@@ -311,18 +376,35 @@ def dashboard_summary(
         if occurred:
             # Konversi occurred_at (UTC/aware) ke tanggal WIB (Asia/Jakarta)
             occurred_wib = occurred.astimezone(jakarta_tz)
-            day_key = occurred_wib.strftime("%Y-%m-%d")
+            if is_month_granularity:
+                series_key = occurred_wib.strftime("%Y-%m")
+            else:
+                series_key = occurred_wib.strftime("%Y-%m-%d")
         else:
-            day_key = now_jakarta.strftime("%Y-%m-%d")
+            if is_month_granularity:
+                series_key = now_jakarta.strftime("%Y-%m")
+            else:
+                series_key = now_jakarta.strftime("%Y-%m-%d")
 
-        if day_key not in series_map:
-            series_map[day_key] = {"date": day_key, "gmv": Decimal("0.00"), "total_orders": 0, "total_qty_sold": 0}
-        series_map[day_key]["gmv"] += amt
-        series_map[day_key]["total_orders"] += 1
-        series_map[day_key]["total_qty_sold"] += q
+        if series_key not in series_map:
+            series_map[series_key] = {"date": series_key, "gmv": Decimal("0.00"), "total_orders": 0, "total_qty_sold": 0}
+        series_map[series_key]["gmv"] += amt
+        series_map[series_key]["total_orders"] += 1
+        series_map[series_key]["total_qty_sold"] += q
 
     sorted_series = [{"date": k, "gmv": _num(v["gmv"]), "total_orders": v["total_orders"], "total_qty_sold": v["total_qty_sold"]} for k, v in sorted(series_map.items())]
-    by_store_list = [{"store_id": v["store_id"], "store_name": v["store_name"], "platform": v["platform"], "gmv": _num(v["gmv"]), "total_orders": v["total_orders"], "total_qty_sold": v["total_qty_sold"]} for v in store_stats.values()]
+    by_store_list = [
+        {
+            "store_id": v["store_id"],
+            "store_name": v["store_name"],
+            "platform": v["platform"],
+            "gmv": _num(v["gmv"]),
+            "total_orders": v["total_orders"],
+            "cancelled_orders": v["cancelled_orders"],
+            "total_qty_sold": v["total_qty_sold"],
+        }
+        for v in store_stats.values()
+    ]
 
     return {
         "gmv": _num(total_gmv),

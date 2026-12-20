@@ -10,6 +10,7 @@
 import json
 import time
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal
 
 import pytest
@@ -640,4 +641,71 @@ def test_dashboard_summary_excludes_cancelled_orders(env):
     assert d["cancelled_orders"] == 2
     assert d["gmv"] == 100000.0
     assert d["total_qty_sold"] == 1
+
+def test_dashboard_summary_period_year_12_buckets(env):
+    """Memastikan period=year menghasilkan tepat 12 bucket series YYYY-01 sampai YYYY-12."""
+    client, factory = env
+    s1, ws = _make_store(factory, "shopee", "Shopee Year Test")
+    
+    jakarta_tz = ZoneInfo("Asia/Jakarta")
+    order_wib = datetime(2026, 5, 15, 12, 0, 0, tzinfo=jakarta_tz)
+    _seed_order(factory, s1, "ORD-YEAR-1", "300000.00", 2, occurred_at=order_wib.astimezone(timezone.utc))
+
+    r = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws, "period": "year", "year": 2026})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["period"] == "year"
+    series = d["series"]
+    assert len(series) == 12
+    assert series[0]["date"] == "2026-01"
+    assert series[4]["date"] == "2026-05"
+    assert series[4]["gmv"] == 300000.0
+    assert series[4]["total_orders"] == 1
+    assert series[11]["date"] == "2026-12"
+
+
+def test_dashboard_summary_by_store_cancelled_and_month(env):
+    """Memastikan filter period=month dengan start_date/end_date dan by_store mencakup cancelled_orders."""
+    client, factory = env
+    s1, ws = _make_store(factory, "shopee", "Store A")
+    s2, _ = _make_store(factory, "tiktok", "Store B", workspace_id=ws)
+
+    jakarta_tz = ZoneInfo("Asia/Jakarta")
+    dt = datetime(2026, 11, 10, 10, 0, 0, tzinfo=jakarta_tz).astimezone(timezone.utc)
+
+    _seed_order(factory, s1, "ORD-A1", "100000.00", 1, occurred_at=dt)
+    
+    db = factory()
+    from app.models import Order
+    canc = Order(
+        store_id=s2, order_sn="ORD-B-CANC", order_status="CANCELLED",
+        total_amount=Decimal("50000.00"), shipping_fee=Decimal("0.00"),
+        currency="IDR", timezone="Asia/Jakarta", occurred_at=dt
+    )
+    db.add(canc)
+    db.commit()
+    db.close()
+
+    r = client.get("/api/v1/dashboard/summary", params={
+        "workspace_id": ws,
+        "period": "month",
+        "start_date": "2026-11-01",
+        "end_date": "2026-11-30"
+    })
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["total_orders"] == 1
+    assert d["cancelled_orders"] == 1
+    assert d["gmv"] == 100000.0
+    
+    by_store = {b["store_id"]: b for b in d["by_store"]}
+    assert s1 in by_store
+    assert by_store[s1]["total_orders"] == 1
+    assert by_store[s1]["cancelled_orders"] == 0
+    assert by_store[s1]["gmv"] == 100000.0
+
+    assert s2 in by_store
+    assert by_store[s2]["total_orders"] == 0
+    assert by_store[s2]["cancelled_orders"] == 1
+    assert by_store[s2]["gmv"] == 0.0
 
