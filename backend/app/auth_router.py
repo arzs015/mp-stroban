@@ -106,19 +106,7 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
-@router.post("/login")
-@router.get("/me")
-def get_me_profile(user: User = Depends(get_current_user)) -> Any:
-    return {
-        "ok": True,
-        "email": user.email,
-        "full_name": user.full_name,
-        "role": user.role,
-        "workspace_id": str(user.workspace_id),
-    }
-
-
-
+@router.post("/login", response_model=None)
 def login(req: LoginRequest, db: Session = Depends(get_db)):
     """Endpoint login yang memeriksa tabel users terlebih dahulu (email.strip().lower(), is_active == True, verify_password),
     dengan fallback ke environment variables jika tabel users kosong/tidak ditemukan (untuk backward compatibility test_auth.py).
@@ -189,4 +177,15 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid email or password"
     )
+
+
+@router.get("/me")
+def get_me_profile(user: User = Depends(get_current_user)) -> Any:
+    return {
+        "ok": True,
+        "email": user.email,
+        "full_name": user.full_name,
+        "role": user.role,
+        "workspace_id": str(user.workspace_id),
+    }
 
