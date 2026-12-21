@@ -7,7 +7,7 @@ from .database import SessionLocal, engine, Base
 from .models import (
     Workspace, MarketplaceStore, ProductSKU, Order, OrderItem,
     ReturnRefund, SettlementFeeLine, AdCampaignDaily, AffiliateCommission,
-    ApprovalAction, AuditLog
+    ApprovalAction, AuditLog, User, hash_password
 )
 from .utils import encrypt_token
 
@@ -124,6 +124,65 @@ def ensure_primary_workspace(db: Session) -> str:
     db.commit()
     return str(ws.id)
 
+def ensure_default_users(db: Session) -> None:
+    """Seed user default (idempoten) dari environment variabel.
+
+    - DEMO_LOGIN_EMAIL / DEMO_LOGIN_PASSWORD -> user role="reviewer"
+      terhubung ke "Stroban Demo Workspace".
+    - Jika OWNER_LOGIN_EMAIL & OWNER_LOGIN_PASSWORD diset -> user role="owner"
+      terhubung ke workspace produksi ("Stroban Primary Workspace", bukan demo).
+
+    Password asli hanya dibaca dari environment; hanya hash scrypt yang disimpan.
+    """
+    demo_ws_id = ensure_reviewer_demo_workspace(db)
+
+    demo_email = os.getenv("DEMO_LOGIN_EMAIL", "reviewer@stroban.id").strip().lower()
+    demo_password = os.getenv("DEMO_LOGIN_PASSWORD", "inipASSword123")
+
+    existing_demo = (
+        db.query(User).filter(User.email == demo_email, User.workspace_id == demo_ws_id).first()
+    )
+    if not existing_demo:
+        password_hash, password_salt = hash_password(demo_password)
+        db.add(
+            User(
+                workspace_id=demo_ws_id,
+                email=demo_email,
+                password_hash=password_hash,
+                password_salt=password_salt,
+                full_name="Demo Reviewer",
+                role="reviewer",
+                is_active=True,
+            )
+        )
+        db.flush()
+
+    owner_email = os.getenv("OWNER_LOGIN_EMAIL", "").strip().lower()
+    owner_password = os.getenv("OWNER_LOGIN_PASSWORD", "").strip()
+    if owner_email and owner_password:
+        primary_ws_id = ensure_primary_workspace(db)
+        existing_owner = (
+            db.query(User)
+            .filter(User.email == owner_email, User.workspace_id == primary_ws_id)
+            .first()
+        )
+        if not existing_owner:
+            password_hash, password_salt = hash_password(owner_password)
+            db.add(
+                User(
+                    workspace_id=primary_ws_id,
+                    email=owner_email,
+                    password_hash=password_hash,
+                    password_salt=password_salt,
+                    full_name="Owner",
+                    role="owner",
+                    is_active=True,
+                )
+            )
+            db.flush()
+    db.commit()
+
+
 def seed_database():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
@@ -145,6 +204,7 @@ def seed_database():
 
         ensure_reviewer_demo_workspace(db)
         ensure_primary_workspace(db)
+        ensure_default_users(db)
     except Exception as e:
         db.rollback()
         print(f"Error seeding database: {e}")

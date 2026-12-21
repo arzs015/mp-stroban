@@ -1,11 +1,71 @@
-﻿import uuid
-from sqlalchemy import Column, String, DateTime, Numeric, Integer, Boolean, Text, ForeignKey, Date, UniqueConstraint, JSON
+﻿import hashlib
+import hmac
+import secrets
+import uuid
+from sqlalchemy import (
+    Column,
+    String,
+    DateTime,
+    Numeric,
+    Integer,
+    Boolean,
+    Text,
+    ForeignKey,
+    Date,
+    UniqueConstraint,
+    JSON,
+    CheckConstraint,
+)
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.sql import func
 from .database import Base
 
 # Cross-dialect UUID (compatible with both PostgreSQL and SQLite for tests)
 PGUUID = String(36)
+
+# --- Helpers autentikasi password (hashlib.scrypt bawaan Python, tanpa dependency C tambahan) ---
+def hash_password(password: str) -> tuple[str, str]:
+    """Hash plaintext password menggunakan hashlib.scrypt + random salt.
+
+    Mengembalikan (hash_hex, salt_hex). Tidak memerlukan library kripto eksternal.
+    """
+    salt = secrets.token_bytes(16)
+    key = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
+    return key.hex(), salt.hex()
+
+
+def verify_password(password: str, hash_hex: str, salt_hex: str) -> bool:
+    """Verifikasi plaintext password terhadap hash scrypt dengan perbandingan constant-time."""
+    try:
+        salt = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+    key = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
+    return hmac.compare_digest(key.hex(), hash_hex)
+
+
+class User(Base):
+    """Akun pengguna untuk RBAC per workspace. Semua aksi user diisolasi per workspace_id."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("role IN ('owner','admin','finance','staff','reviewer')", name="chk_user_role"),
+    )
+
+    id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()))
+    workspace_id = Column(PGUUID, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(128), nullable=False)
+    password_salt = Column(String(64), nullable=False)
+    full_name = Column(String(255), nullable=False)
+    role = Column(String(50), nullable=False)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.current_timestamp())
+
+    @staticmethod
+    def normalize_email(email: str) -> str:
+        """Simpan email selalu lowercase dan di-trim."""
+        return email.strip().lower()
 
 
 class WorkspaceToken(Base):

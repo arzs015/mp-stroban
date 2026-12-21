@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .database import Base, engine, SessionLocal
-from .seed import ensure_reviewer_demo_workspace
+from .seed import ensure_reviewer_demo_workspace, ensure_default_users
 
 # Import modul models mendaftarkan SELURUH tabel SQLAlchemy ke
 # Base.metadata (termasuk marketplace_stores) sebelum startup berjalan.
@@ -38,6 +38,7 @@ async def lifespan(app: FastAPI):
         db = SessionLocal()
         try:
             ensure_reviewer_demo_workspace(db)
+            ensure_default_users(db)
         finally:
             db.close()
     except Exception as e:
