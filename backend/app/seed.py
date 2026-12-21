@@ -103,6 +103,27 @@ def ensure_reviewer_demo_workspace(db: Session) -> str:
     print("Stroban Demo Workspace created successfully.")
     return str(ws.id)
 
+def ensure_primary_workspace(db: Session) -> str:
+    """Membuat atau memastikan keberadaan workspace utama/produksi ('Stroban Primary Workspace')
+    yang terpisah dari 'Stroban Demo Workspace'.
+    Mengembalikan workspace_id (string UUID).
+    """
+    ws_name = "Stroban Primary Workspace"
+    ws = db.query(Workspace).filter(Workspace.name == ws_name).first()
+    if ws:
+        return str(ws.id)
+
+    # Cek apakah ada workspace selain "Stroban Demo Workspace"
+    other_ws = db.query(Workspace).filter(Workspace.name != "Stroban Demo Workspace").first()
+    if other_ws:
+        return str(other_ws.id)
+
+    print("Creating Stroban Primary Workspace for owner...")
+    ws = Workspace(name=ws_name)
+    db.add(ws)
+    db.commit()
+    return str(ws.id)
+
 def seed_database():
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
@@ -123,12 +144,14 @@ def seed_database():
             db.commit()
 
         ensure_reviewer_demo_workspace(db)
+        ensure_primary_workspace(db)
     except Exception as e:
         db.rollback()
         print(f"Error seeding database: {e}")
         raise
     finally:
         db.close()
+
 
 if __name__ == "__main__":
     seed_database()

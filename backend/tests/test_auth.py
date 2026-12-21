@@ -113,3 +113,85 @@ def test_reviewer_workspace_separation():
     finally:
         db.close()
 
+
+def test_auth_login_owner_success(monkeypatch):
+    """Login owner: mengembalikan role 'owner' dan workspace_id != demo_workspace_id."""
+    # Set owner credentials via env
+    monkeypatch.setenv("OWNER_LOGIN_EMAIL", "owner@stroban.app")
+    monkeypatch.setenv("OWNER_LOGIN_PASSWORD", "owner123")
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "owner@stroban.app", "password": "owner123"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["ok"] is True
+    assert data["email"] == "owner@stroban.app"
+    assert data["role"] == "owner"
+    assert "workspace_id" in data
+    assert isinstance(data["workspace_id"], str)
+    assert len(data["workspace_id"]) > 0
+    assert "token" in data
+    assert isinstance(data["token"], str)
+    assert len(data["token"]) > 10
+
+    # Verify workspace_id is NOT the demo workspace ID
+    db = SessionLocal()
+    try:
+        # Get demo workspace ID (ensure it exists)
+        from app.seed import ensure_reviewer_demo_workspace
+        demo_ws_id = ensure_reviewer_demo_workspace(db)
+        # Owner workspace_id must be different
+        assert data["workspace_id"] != demo_ws_id, (
+            f"Owner workspace_id {data['workspace_id']} must differ from demo workspace_id {demo_ws_id}"
+        )
+    finally:
+        db.close()
+
+
+def test_auth_login_owner_wrong_password(monkeypatch):
+    """Password owner salah → 401."""
+    monkeypatch.setenv("OWNER_LOGIN_EMAIL", "owner@stroban.app")
+    monkeypatch.setenv("OWNER_LOGIN_PASSWORD", "owner123")
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "owner@stroban.app", "password": "wrongPassword"},
+    )
+    assert response.status_code == 401
+    data = response.json()
+    assert "detail" in data
+
+
+def test_auth_login_reviewer_still_returns_demo_workspace(monkeypatch):
+    """Login reviewer tetap mengembalikan demo workspace (regression test)."""
+    # Clear owner credentials if set, use default reviewer credentials
+    monkeypatch.delenv("OWNER_LOGIN_EMAIL", raising=False)
+    monkeypatch.delenv("OWNER_LOGIN_PASSWORD", raising=False)
+    monkeypatch.setenv("DEMO_LOGIN_EMAIL", "reviewer@stroban.app")
+    monkeypatch.setenv("DEMO_LOGIN_PASSWORD", "reviewer123")
+
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": "reviewer@stroban.app", "password": "reviewer123"},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["ok"] is True
+    assert data["role"] == "reviewer"
+    assert "workspace_id" in data
+    assert isinstance(data["workspace_id"], str)
+    assert len(data["workspace_id"]) > 0
+
+    # Verify workspace_id corresponds to demo workspace
+    db = SessionLocal()
+    try:
+        from app.seed import ensure_reviewer_demo_workspace
+        demo_ws_id = ensure_reviewer_demo_workspace(db)
+        assert data["workspace_id"] == demo_ws_id, (
+            f"Reviewer workspace_id {data['workspace_id']} must equal demo workspace_id {demo_ws_id}"
+        )
+    finally:
+        db.close()
+
