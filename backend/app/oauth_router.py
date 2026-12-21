@@ -546,7 +546,17 @@ def get_shopee_authorize_url(
             detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
         )
 
-    redirect_url = (os.getenv("SHOPEE_REDIRECT_URL") or "http://localhost:8000/api/v1/oauth/shopee/callback").strip()
+    shopee_redirect_env = (os.getenv("SHOPEE_REDIRECT_URI") or os.getenv("SHOPEE_REDIRECT_URL") or "").strip().strip('"').strip("'")
+    if not shopee_redirect_env:
+        env_mode = (os.getenv("ENVIRONMENT") or os.getenv("RAILWAY_ENVIRONMENT") or "").strip().lower()
+        is_production = env_mode in ("production", "prod", "live")
+        if is_production:
+            logger.warning("Production environment detected but SHOPEE_REDIRECT_URI / SHOPEE_REDIRECT_URL is not configured! Falling back to localhost:8000.")
+        logger.info("Using resolved Shopee redirect URL | env_var=%s | source=%s", "SHOPEE_REDIRECT_URI/SHOPEE_REDIRECT_URL", "fallback")
+        redirect_url = "http://localhost:8000/api/v1/oauth/shopee/callback"
+    else:
+        logger.info("Using resolved Shopee redirect URL | env_var=%s | configured=yes", "SHOPEE_REDIRECT_URI or SHOPEE_REDIRECT_URL")
+        redirect_url = shopee_redirect_env
     waypoint = "/api/v2/shop/auth_partner"
     timestamp = int(time.time())
     sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
@@ -600,7 +610,17 @@ def get_tiktok_authorize_url(
     # TikTok authorize endpoint (service_id or app_key)
     # Standard TikTok Shop Partner center auth URL: https://services.tiktokshop.com/open/authorize or auth.tiktok-shops.com
     tiktok_auth_host = (os.getenv("TIKTOK_AUTH_HOST") or "https://services.tiktokshop.com").strip().rstrip("/")
-    redirect_url = (os.getenv("TIKTOK_REDIRECT_URL") or "http://localhost:8000/api/v1/oauth/tiktok/callback").strip()
+    tiktok_redirect_env = (os.getenv("TIKTOK_REDIRECT_URI") or os.getenv("TIKTOK_REDIRECT_URL") or "").strip().strip('"').strip("'")
+    if not tiktok_redirect_env:
+        env_mode = (os.getenv("ENVIRONMENT") or os.getenv("RAILWAY_ENVIRONMENT") or "").strip().lower()
+        is_production = env_mode in ("production", "prod", "live")
+        if is_production:
+            logger.warning("Production environment detected but TIKTOK_REDIRECT_URI / TIKTOK_REDIRECT_URL is not configured! Falling back to localhost:8000.")
+        logger.info("Using resolved TikTok redirect URL | env_var=%s | source=%s", "TIKTOK_REDIRECT_URI/TIKTOK_REDIRECT_URL", "fallback")
+        redirect_url = "http://localhost:8000/api/v1/oauth/tiktok/callback"
+    else:
+        logger.info("Using resolved TikTok redirect URL | env_var=%s | configured=yes", "TIKTOK_REDIRECT_URI or TIKTOK_REDIRECT_URL")
+        redirect_url = tiktok_redirect_env
 
     import urllib.parse
     query_params = {
