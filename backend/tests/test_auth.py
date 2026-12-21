@@ -2,11 +2,15 @@ import pytest
 import os
 from fastapi.testclient import TestClient
 from app.main import app
-from app.database import SessionLocal
+from app.database import SessionLocal, Base, engine
 from app.seed import ensure_reviewer_demo_workspace
 from app.models import Workspace, MarketplaceStore
 
+# Pastikan tabel dibuat saat test auth dijalankan
+Base.metadata.create_all(bind=engine)
+
 client = TestClient(app)
+
 
 def test_auth_login_success(monkeypatch):
     monkeypatch.setenv("DEMO_LOGIN_EMAIL", "testreviewer@stroban.app")

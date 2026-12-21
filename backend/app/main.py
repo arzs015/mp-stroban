@@ -20,7 +20,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from .database import Base, engine
+from .database import Base, engine, SessionLocal
+from .seed import ensure_reviewer_demo_workspace
 
 # Import modul models mendaftarkan SELURUH tabel SQLAlchemy ke
 # Base.metadata (termasuk marketplace_stores) sebelum startup berjalan.
@@ -29,9 +30,20 @@ from .models import ApprovalAction
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: buat tabel yang belum ada pada database, serta jalankan background auto-sync loop."""
+    """Startup: buat tabel yang belum ada pada database, serta pastikan demo workspace dan jalankan background auto-sync loop."""
     Base.metadata.create_all(bind=engine)
     
+    # Pastikan reviewer demo workspace tersedia secara idempoten saat startup (aman untuk Railway/Production)
+    try:
+        db = SessionLocal()
+        try:
+            ensure_reviewer_demo_workspace(db)
+        finally:
+            db.close()
+    except Exception as e:
+        # Jangan gagalkan startup jika tabel belum siap atau terjadi error koneksi awal
+        pass
+
     # Jalankan background auto-sync task
     sync_task = None
     if os.getenv("AUTO_SYNC_ENABLED", "true").lower() not in ("false", "0", "no") and not ("pytest" in sys.modules or os.getenv("PYTEST_CURRENT_TEST")):
