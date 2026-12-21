@@ -195,3 +195,33 @@ def test_auth_login_reviewer_still_returns_demo_workspace(monkeypatch):
     finally:
         db.close()
 
+
+def test_ensure_primary_workspace_empty_db_scenario(monkeypatch):
+    """Unit test pytest khusus kondisi DB kosong:
+    Hanya demo workspace yang ada terlebih dulu -> login owner harus membuat & mengembalikan
+    workspace produksi berbeda (bukan demo), bernama 'Stroban Production Workspace'.
+    """
+    db = SessionLocal()
+    try:
+        # Bersihkan DB atau pastikan hanya demo workspace yang ada atau kosongkan workspace non-demo
+        db.query(Workspace).filter(Workspace.name != "Stroban Demo Workspace").delete()
+        db.commit()
+
+        # Pastikan demo workspace ada
+        demo_ws_id = ensure_reviewer_demo_workspace(db)
+
+        # Jalankan ensure_primary_workspace pada kondisi hanya demo workspace yang ada
+        from app.seed import ensure_primary_workspace
+        prod_ws_id = ensure_primary_workspace(db)
+
+        # Verifikasi bahwa prod_ws_id berhasil dibuat dan berbeda dari demo_ws_id
+        assert prod_ws_id != demo_ws_id
+
+        # Verifikasi nama workspace produksi adalah "Stroban Production Workspace"
+        prod_ws = db.query(Workspace).filter(Workspace.id == prod_ws_id).first()
+        assert prod_ws is not None
+        assert prod_ws.name == "Stroban Production Workspace"
+    finally:
+        db.close()
+
+

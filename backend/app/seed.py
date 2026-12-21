@@ -104,21 +104,19 @@ def ensure_reviewer_demo_workspace(db: Session) -> str:
     return str(ws.id)
 
 def ensure_primary_workspace(db: Session) -> str:
-    """Membuat atau memastikan keberadaan workspace utama/produksi ('Stroban Primary Workspace')
-    yang terpisah dari 'Stroban Demo Workspace'.
+    """Membuat atau memastikan keberadaan workspace utama/produksi ('Stroban Production Workspace')
+    yang terpisah dari 'Stroban Demo Workspace' (selalu memfilter Workspace.name != 'Stroban Demo Workspace').
+    Jika belum ada workspace produksi selain demo, buat workspace baru bernama 'Stroban Production Workspace'.
     Mengembalikan workspace_id (string UUID).
     """
-    ws_name = "Stroban Primary Workspace"
-    ws = db.query(Workspace).filter(Workspace.name == ws_name).first()
-    if ws:
-        return str(ws.id)
-
-    # Cek apakah ada workspace selain "Stroban Demo Workspace"
+    ws_name = "Stroban Production Workspace"
+    
+    # Cek apakah ada workspace produksi (selain "Stroban Demo Workspace")
     other_ws = db.query(Workspace).filter(Workspace.name != "Stroban Demo Workspace").first()
     if other_ws:
         return str(other_ws.id)
 
-    print("Creating Stroban Primary Workspace for owner...")
+    print("Creating Stroban Production Workspace for owner...")
     ws = Workspace(name=ws_name)
     db.add(ws)
     db.commit()
@@ -130,7 +128,9 @@ def ensure_default_users(db: Session) -> None:
     - DEMO_LOGIN_EMAIL / DEMO_LOGIN_PASSWORD -> user role="reviewer"
       terhubung ke "Stroban Demo Workspace".
     - Jika OWNER_LOGIN_EMAIL & OWNER_LOGIN_PASSWORD diset -> user role="owner"
-      terhubung ke workspace produksi ("Stroban Primary Workspace", bukan demo).
+      terhubung ke workspace produksi ("Stroban Production Workspace", bukan demo).
+      Jika user owner saat ini masih terhubung ke "Stroban Demo Workspace", perbarui workspace_id-nya
+      ke "Stroban Production Workspace" yang baru tersebut.
 
     Password asli hanya dibaca dari environment; hanya hash scrypt yang disimpan.
     """
@@ -161,12 +161,19 @@ def ensure_default_users(db: Session) -> None:
     owner_password = os.getenv("OWNER_LOGIN_PASSWORD", "").strip()
     if owner_email and owner_password:
         primary_ws_id = ensure_primary_workspace(db)
+        
+        # Cek apakah user dengan role="owner" atau email owner sudah ada di DB
         existing_owner = (
             db.query(User)
-            .filter(User.email == owner_email, User.workspace_id == primary_ws_id)
+            .filter((User.email == owner_email) | (User.role == "owner"))
             .first()
         )
-        if not existing_owner:
+        if existing_owner:
+            # Jika user owner saat ini masih terhubung ke "Stroban Demo Workspace", perbarui workspace_id-nya ke primary_ws_id
+            if str(existing_owner.workspace_id) == demo_ws_id or existing_owner.workspace.name == "Stroban Demo Workspace":
+                existing_owner.workspace_id = primary_ws_id
+            existing_owner.email = owner_email
+        else:
             password_hash, password_salt = hash_password(owner_password)
             db.add(
                 User(
