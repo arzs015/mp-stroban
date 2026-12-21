@@ -1,15 +1,16 @@
 import pytest
 import os
 from fastapi.testclient import TestClient
-from app.main import app
+from app.models import Workspace, MarketplaceStore
 from app.database import SessionLocal, Base, engine
 from app.seed import ensure_reviewer_demo_workspace
-from app.models import Workspace, MarketplaceStore
+from app.main import app
 
-# Pastikan tabel dibuat saat test auth dijalankan
+# Pastikan tabel dibuat setelah models diimpor
 Base.metadata.create_all(bind=engine)
 
 client = TestClient(app)
+
 
 
 def test_auth_login_success(monkeypatch):
