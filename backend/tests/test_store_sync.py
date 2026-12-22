@@ -129,8 +129,16 @@ def test_tiktok_expires_at_relative_duration():
 
 def test_tiktok_oauth_callback_timestamp_expiry(sync_client):
     import app.oauth_router as oauth
+    from app.models import Workspace
 
     client, factory = sync_client
+    db = factory()
+    ws = Workspace(name="WS Test")
+    db.add(ws)
+    db.commit()
+    db.refresh(ws)
+    ws_id = ws.id
+    db.close()
 
     def fake_exchange(code, state):
         return {
@@ -143,7 +151,7 @@ def test_tiktok_oauth_callback_timestamp_expiry(sync_client):
     original = oauth._exchange_tiktok_token
     oauth._exchange_tiktok_token = fake_exchange
     try:
-        res = client.get("/api/v1/oauth/tiktok/callback", params={"code": "c1", "state": "s1"})
+        res = client.get("/api/v1/oauth/tiktok/callback", params={"code": "c1", "state": str(ws_id)})
     finally:
         oauth._exchange_tiktok_token = original
     assert res.status_code == 200, res.text

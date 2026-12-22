@@ -15,7 +15,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import ApprovalAction, AuditLog, MarketplaceStore, Workspace
+from .auth_router import get_current_user
+from .models import ApprovalAction, AuditLog, MarketplaceStore, User, Workspace
 
 # Schema & konstanta lama tetap didefinisikan di main.py (kontrak tes Sprint 2);
 # modul ini hanya mereferensikannya ulang agar tidak ada duplikasi definisi.
@@ -150,16 +151,35 @@ def list_approvals(
     store_id: Optional[str] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
     limit: int = Query(100, ge=1, le=500),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
-    """Daftar usulan untuk UI (paling baru dulu)."""
+    """Daftar usulan untuk UI (paling baru dulu). Wajib memfilter ketat berdasarkan current_user.workspace_id."""
+    effective_ws_id = current_user.workspace_id
+    if workspace_id and str(workspace_id) != str(effective_ws_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: workspace_id mismatch with current user workspace"
+        )
+
     query = db.query(ApprovalAction).order_by(ApprovalAction.created_at.desc())
-    if workspace_id:
-        query = query.filter(ApprovalAction.workspace_id == workspace_id)
+    query = query.filter(ApprovalAction.workspace_id == str(effective_ws_id))
+
     if store_id:
+        store_check = db.query(MarketplaceStore).filter(
+            MarketplaceStore.id == store_id,
+            MarketplaceStore.workspace_id == str(effective_ws_id)
+        ).first()
+        if not store_check:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Forbidden: store does not belong to current user workspace"
+            )
         query = query.filter(ApprovalAction.store_id == store_id)
+
     if status_filter:
         query = query.filter(ApprovalAction.status == status_filter)
+
     records = query.limit(limit).all()
     out: List[Dict[str, Any]] = []
     for rec in records:

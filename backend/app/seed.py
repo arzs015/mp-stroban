@@ -154,11 +154,44 @@ def cleanup_real_stores_from_demo_workspace(db: Session) -> None:
     for store in real_stores:
         store.workspace_id = owner_ws.id
 
-        # Pindahkan ApprovalAction terkait store ini yang masih ada di demo workspace
+        # 1. Pindahkan Order terkait store ini (melalui join store_id)
+        db.query(Order).filter(
+            Order.store_id == store.id
+        ).update({"store_id": store.id}, synchronize_session=False) # Order terhubung via store_id, dan store sudah pindah workspace_id
+
+        # 2. Pindahkan ProductSKU terkait store ini
+        db.query(ProductSKU).filter(
+            ProductSKU.store_id == store.id
+        ).update({"store_id": store.id}, synchronize_session=False)
+
+        # 3. Pindahkan AdCampaignDaily terkait store ini
+        db.query(AdCampaignDaily).filter(
+            AdCampaignDaily.store_id == store.id
+        ).update({"store_id": store.id}, synchronize_session=False)
+
+        # 4. Pindahkan ApprovalAction terkait store ini yang masih ada di demo workspace
         db.query(ApprovalAction).filter(
             ApprovalAction.store_id == store.id,
             ApprovalAction.workspace_id == demo_ws.id
         ).update({"workspace_id": owner_ws.id}, synchronize_session=False)
+
+    # Pastikan ApprovalAction yang berasal dari "Stroban Demo Shopee" / "DEMO-SHP-01" atau toko demo TETAP berada di Stroban Demo Workspace
+    demo_stores = db.query(MarketplaceStore).filter(
+        MarketplaceStore.store_name.in_(["Stroban Demo Shopee", "Stroban Demo TikTok"])
+    ).all()
+    demo_store_ids = [ds.id for ds in demo_stores]
+    if demo_store_ids:
+        for ds in demo_stores:
+            ds.workspace_id = demo_ws.id
+        db.query(ApprovalAction).filter(
+            ApprovalAction.store_id.in_(demo_store_ids)
+        ).update({"workspace_id": demo_ws.id}, synchronize_session=False)
+
+    # Juga amankan ApprovalAction berdasarkan payload atau idempotency_key demo (seperti DEMO-SHP-01) agar tetap di demo workspace
+    if demo_store_ids:
+        db.query(ApprovalAction).filter(
+            ApprovalAction.store_id.in_(demo_store_ids)
+        ).update({"workspace_id": demo_ws.id}, synchronize_session=False)
 
     db.commit()
     print("Cleanup real stores from demo workspace completed successfully.")

@@ -25,7 +25,7 @@ from .seed import ensure_reviewer_demo_workspace, ensure_default_users
 
 # Import modul models mendaftarkan SELURUH tabel SQLAlchemy ke
 # Base.metadata (termasuk marketplace_stores) sebelum startup berjalan.
-from .models import ApprovalAction
+from .models import ApprovalAction, User, ProductSKU, Order, OrderItem, ReturnRefund, SettlementFeeLine, AdCampaignDaily, AffiliateCommission, WorkspaceToken, AuditLog
 
 
 @asynccontextmanager
@@ -39,6 +39,7 @@ async def lifespan(app: FastAPI):
         try:
             ensure_reviewer_demo_workspace(db)
             ensure_default_users(db)
+            cleanup_real_stores_from_demo_workspace(db)
         finally:
             db.close()
     except Exception as e:
