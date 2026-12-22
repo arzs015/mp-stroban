@@ -1,5 +1,6 @@
 import pytest
 import os
+from datetime import datetime, timezone, timedelta
 from fastapi.testclient import TestClient
 from app.models import Workspace, MarketplaceStore
 from app.database import SessionLocal, Base, engine
@@ -112,6 +113,65 @@ def test_reviewer_workspace_separation():
             assert ows.name != "Stroban Demo Workspace"
     finally:
         db.close()
+def test_cleanup_real_stores_migrates_to_owner_and_keeps_demo_clean():
+    """Memverifikasi bahwa:
+    1. Toko real ('STROBAN', 'strobanjogja') yang tersimpan di 'Stroban Demo Workspace' 
+       dipindahkan ke workspace owner saat cleanup dijalankan.
+    2. Data demo ('Stroban Demo Shopee' & 'Stroban Demo TikTok') tetap berada di 'Stroban Demo Workspace'.
+    3. Cleanup aman & idempoten (bisa dijalankan berulang kali tanpa error atau kehilangan data).
+    """
+    from app.seed import cleanup_real_stores_from_demo_workspace, ensure_reviewer_demo_workspace, ensure_primary_workspace
+    db = SessionLocal()
+    try:
+        demo_ws_id = ensure_reviewer_demo_workspace(db)
+        demo_ws = db.query(Workspace).filter(Workspace.id == demo_ws_id).first()
+
+        # Buat toko real 'STROBAN' dan 'strobanjogja' di dalam demo workspace (simulasi bug fallback OAuth)
+        real_store_1 = MarketplaceStore(
+            workspace_id=demo_ws.id,
+            platform="shopee",
+            store_name="STROBAN",
+            shop_id=999001,
+            encrypted_access_token="enc_token_1",
+            encrypted_refresh_token="enc_refresh_1",
+            token_expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+            is_active=True
+        )
+        real_store_2 = MarketplaceStore(
+            workspace_id=demo_ws.id,
+            platform="tiktok",
+            store_name="strobanjogja",
+            shop_id=999002,
+            encrypted_access_token="enc_token_2",
+            encrypted_refresh_token="enc_refresh_2",
+            token_expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+            is_active=True
+        )
+        db.add_all([real_store_1, real_store_2])
+        db.commit()
+
+        # Jalankan cleanup
+        cleanup_real_stores_from_demo_workspace(db)
+
+        # Verifikasi toko real sudah pindah ke workspace owner
+        db.refresh(real_store_1)
+        db.refresh(real_store_2)
+        assert str(real_store_1.workspace_id) != str(demo_ws.id)
+        assert str(real_store_2.workspace_id) != str(demo_ws.id)
+
+        # Verifikasi Stroban Demo Workspace HANYA berisi 'Stroban Demo Shopee' dan 'Stroban Demo TikTok'
+        remaining_demo_stores = db.query(MarketplaceStore).filter(MarketplaceStore.workspace_id == demo_ws.id).all()
+        assert len(remaining_demo_stores) == 2
+        remaining_names = {s.store_name for s in remaining_demo_stores}
+        assert remaining_names == {"Stroban Demo Shopee", "Stroban Demo TikTok"}
+
+        # Jalankan cleanup lagi untuk menguji idempotensi (tidak boleh error / merusak data)
+        cleanup_real_stores_from_demo_workspace(db)
+        remaining_demo_stores_retry = db.query(MarketplaceStore).filter(MarketplaceStore.workspace_id == demo_ws.id).all()
+        assert len(remaining_demo_stores_retry) == 2
+    finally:
+        db.close()
+
 
 
 def test_auth_login_owner_success(monkeypatch):

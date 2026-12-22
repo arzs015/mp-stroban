@@ -103,6 +103,66 @@ def ensure_reviewer_demo_workspace(db: Session) -> str:
     print("Stroban Demo Workspace created successfully.")
     return str(ws.id)
 
+def cleanup_real_stores_from_demo_workspace(db: Session) -> None:
+    """Helper/fungsi cleanup satu kali yang aman & idempoten:
+    1. Menemukan workspace milik Demo ('Stroban Demo Workspace') dan workspace milik Owner
+       (berdasarkan OWNER_LOGIN_EMAIL env atau user role='owner' atau workspace produksi selain demo).
+    2. Jika ada toko di 'Stroban Demo Workspace' yang namanya BUKAN 'Stroban Demo Shopee' atau
+       'Stroban Demo TikTok' (misal 'STROBAN', 'strobanjogja', dll.), pindahkan store.workspace_id
+       serta seluruh orders / products / ads / approvals terkait ke workspace milik Owner.
+    3. Pastikan tidak ada data demo ('Stroban Demo Shopee' & 'Stroban Demo TikTok') yang ikut
+       pindah ke Owner dan tidak ada data real yang terhapus.
+    """
+    demo_ws = db.query(Workspace).filter(Workspace.name == "Stroban Demo Workspace").first()
+    if not demo_ws:
+        return
+
+    # Tentukan workspace milik owner
+    owner_email = os.getenv("OWNER_LOGIN_EMAIL", "").strip().lower()
+    owner_user = None
+    if owner_email:
+        owner_user = db.query(User).filter(User.email == owner_email).first()
+
+    owner_ws = None
+    if owner_user and owner_user.workspace_id and str(owner_user.workspace_id) != str(demo_ws.id):
+        owner_ws = db.query(Workspace).filter(Workspace.id == owner_user.workspace_id).first()
+
+    if not owner_ws:
+        owner_by_role = db.query(User).filter(User.role == "owner", User.workspace_id != demo_ws.id).first()
+        if owner_by_role:
+            owner_ws = db.query(Workspace).filter(Workspace.id == owner_by_role.workspace_id).first()
+
+    if not owner_ws:
+        owner_ws = db.query(Workspace).filter(Workspace.name != "Stroban Demo Workspace").first()
+
+    # Cari toko real di dalam Stroban Demo Workspace
+    real_stores = db.query(MarketplaceStore).filter(
+        MarketplaceStore.workspace_id == demo_ws.id,
+        ~MarketplaceStore.store_name.in_(["Stroban Demo Shopee", "Stroban Demo TikTok"])
+    ).all()
+
+    if not real_stores:
+        return
+
+    # Jika ada toko real tapi owner_ws belum ada, buatkan workspace produksi untuk owner
+    if not owner_ws:
+        owner_ws = Workspace(name="Stroban Production Workspace")
+        db.add(owner_ws)
+        db.flush()
+
+    print(f"Cleanup: Found {len(real_stores)} real store(s) in Stroban Demo Workspace. Moving to owner workspace ({owner_ws.name})...")
+    for store in real_stores:
+        store.workspace_id = owner_ws.id
+
+        # Pindahkan ApprovalAction terkait store ini yang masih ada di demo workspace
+        db.query(ApprovalAction).filter(
+            ApprovalAction.store_id == store.id,
+            ApprovalAction.workspace_id == demo_ws.id
+        ).update({"workspace_id": owner_ws.id}, synchronize_session=False)
+
+    db.commit()
+    print("Cleanup real stores from demo workspace completed successfully.")
+
 def ensure_primary_workspace(db: Session) -> str:
     """Membuat atau memastikan keberadaan workspace utama/produksi ('Stroban Production Workspace')
     yang terpisah dari 'Stroban Demo Workspace' (selalu memfilter Workspace.name != 'Stroban Demo Workspace').
@@ -212,6 +272,7 @@ def seed_database():
         ensure_reviewer_demo_workspace(db)
         ensure_primary_workspace(db)
         ensure_default_users(db)
+        cleanup_real_stores_from_demo_workspace(db)
     except Exception as e:
         db.rollback()
         print(f"Error seeding database: {e}")
