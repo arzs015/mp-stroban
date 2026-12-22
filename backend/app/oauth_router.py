@@ -24,6 +24,9 @@ from sqlalchemy.orm import Session
 from .database import get_db
 from .models import AuditLog, MarketplaceStore, Workspace
 from .utils import encrypt_token
+from .auth_router import get_current_user
+from .models import AuditLog, MarketplaceStore, User, Workspace
+
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +156,8 @@ def _shopee_shop_sign(partner_id: str, partner_key: str, waypoint: str, timestam
     return hmac.new(str(partner_key).encode(), base, hashlib.sha256).hexdigest()
 
 
+
+
 def _store_oauth_tokens(
     db: Session,
     *,
@@ -169,11 +174,22 @@ def _store_oauth_tokens(
     Pencocokan update: (workspace_id bila diberikan, platform, store_name atau toko pertama platform tersebut di workspace).
     Skema tidak memiliki kolom password — password penjual memang tidak disimpan.
     """
+    if not workspace_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="workspace_id is required and cannot be empty",
+        )
+    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    if ws is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid workspace_id '{workspace_id}'",
+        )
+
     query = db.query(MarketplaceStore).filter(
+        MarketplaceStore.workspace_id == workspace_id,
         MarketplaceStore.platform == platform,
     )
-    if workspace_id:
-        query = query.filter(MarketplaceStore.workspace_id == workspace_id)
     
     # Coba cari berdasarkan shop_id jika ada
     store = None
@@ -191,13 +207,6 @@ def _store_oauth_tokens(
             store = query.first()
 
     if store is None:
-        if not workspace_id:
-            ws = db.query(Workspace).first()
-            if ws is None:
-                ws = Workspace(name="Default Workspace (OAuth callback)")
-                db.add(ws)
-                db.flush()
-            workspace_id = ws.id
         store = MarketplaceStore(
             workspace_id=workspace_id,
             platform=platform,
@@ -532,11 +541,12 @@ def get_shopee_authorize_url(
     dan signature HMAC-SHA256 (waypoint: /api/v2/shop/auth_partner).
     Parameter state mencakup workspace_id agar callback mengetahui tujuan.
     """
-    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    ws_id = workspace_id.strip()
+    ws = db.query(Workspace).filter(Workspace.id == ws_id).first()
     if ws is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace with id '{workspace_id}' not found",
+            detail=f"Workspace with id '{ws_id}' not found",
         )
 
     cfg = _shopee_cfg()
@@ -569,7 +579,7 @@ def get_shopee_authorize_url(
         "timestamp": timestamp,
         "sign": sign,
         "redirect": redirect_url,
-        "state": workspace_id,
+        "state": ws_id,
     }
     encoded_query = urllib.parse.urlencode(query_params)
     authorize_url = f"{base_url}{waypoint}?{encoded_query}"
@@ -590,11 +600,12 @@ def get_tiktok_authorize_url(
 
     Parameter state mencakup workspace_id agar callback mengetahui tujuan.
     """
-    ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
+    ws_id = workspace_id.strip()
+    ws = db.query(Workspace).filter(Workspace.id == ws_id).first()
     if ws is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Workspace with id '{workspace_id}' not found",
+            detail=f"Workspace with id '{ws_id}' not found",
         )
 
     tiktok_service_id = (os.getenv("TIKTOK_SERVICE_ID") or "").strip()
@@ -625,7 +636,7 @@ def get_tiktok_authorize_url(
     import urllib.parse
     query_params = {
         "service_id": service_id_to_use,
-        "state": workspace_id,
+        "state": ws_id,
     }
     if redirect_url:
         query_params["redirect_uri"] = redirect_url
@@ -643,20 +654,48 @@ def shopee_oauth_callback(
     code: str = Query(..., description="Kode otorisasi dari sandbox Shopee (bukan password)"),
     shop_id: int = Query(..., description="ID toko Shopee hasil otorisasi"),
     workspace_id: Optional[str] = Query(None, description="Workspace pemilik toko (opsional)"),
+    state: Optional[str] = Query(None, description="State anti-CSRF / workspace_id"),
     db: Session = Depends(get_db),
 ) -> Any:
     """Terima code + shop_id dari Shopee, tukar token, simpan TERENKRIPSI.
 
-    Tidak menerima username/password penjual dalam bentuk apa pun.
+    Jika workspace_id kosong/None, ambil workspace_id dari parameter state (lakukan .strip()).
+    Validasi bahwa workspace_id tersebut benar-benar ada di tabel Workspace.
     """
+    cfg = _shopee_cfg()
+    if not cfg["partner_id"] or not cfg["partner_key"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
+        )
+
+    resolved_ws_id = workspace_id
+    if not resolved_ws_id and state:
+        resolved_ws_id = state.strip()
+    if resolved_ws_id:
+        resolved_ws_id = resolved_ws_id.strip()
+
+    if not resolved_ws_id:
+        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().rstrip("/")
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept:
+            return RedirectResponse(url=f"{frontend_url}/?oauth=error&reason=invalid_workspace", status_code=303)
+        raise HTTPException(status_code=400, detail="workspace_id or state is required")
+
+    ws = db.query(Workspace).filter(Workspace.id == resolved_ws_id).first()
+    if ws is None:
+        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().rstrip("/")
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept:
+            return RedirectResponse(url=f"{frontend_url}/?oauth=error&reason=invalid_workspace", status_code=303)
+        raise HTTPException(status_code=400, detail=f"Invalid workspace_id '{resolved_ws_id}'")
+
     token_data = _exchange_shopee_token(code, shop_id)
     access_token = token_data.get("access_token") or ""
     refresh_token = token_data.get("refresh_token") or ""
     expire_in = int(token_data.get("expire_in") or 14400)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_in)
 
-    cfg = _shopee_cfg()
-    # Ambil nama toko asli dari Shopee (GET /api/v2/shop/get_shop_info)
     shop_name = f"Shopee Shop {shop_id}"
     try:
         waypoint_info = "/api/v2/shop/get_shop_info"
@@ -678,7 +717,7 @@ def shopee_oauth_callback(
 
     store = _store_oauth_tokens(
         db,
-        workspace_id=workspace_id,
+        workspace_id=resolved_ws_id,
         platform="shopee",
         store_name=shop_name,
         access_token=access_token,
@@ -713,8 +752,32 @@ def tiktok_oauth_callback(
     workspace_id: Optional[str] = Query(None, description="Workspace pemilik toko (opsional)"),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Terima code + state dari TikTok Shop; tukar token dengan grant_type=authorized_code."""
-    # state hanya untuk audit anti-CSRF; nilainya tidak disimpan sebagai kredensial.
+    """Terima code + state dari TikTok Shop; tukar token dengan grant_type=authorized_code.
+
+    Jika workspace_id kosong/None, ambil workspace_id dari parameter state (lakukan .strip()).
+    Validasi bahwa workspace_id tersebut benar-benar ada di tabel Workspace.
+    """
+    resolved_ws_id = workspace_id
+    if not resolved_ws_id and state:
+        resolved_ws_id = state.strip()
+    if resolved_ws_id:
+        resolved_ws_id = resolved_ws_id.strip()
+
+    if not resolved_ws_id:
+        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().rstrip("/")
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept:
+            return RedirectResponse(url=f"{frontend_url}/?oauth=error&reason=invalid_workspace", status_code=303)
+        raise HTTPException(status_code=400, detail="workspace_id or state is required")
+
+    ws = db.query(Workspace).filter(Workspace.id == resolved_ws_id).first()
+    if ws is None:
+        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().rstrip("/")
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept:
+            return RedirectResponse(url=f"{frontend_url}/?oauth=error&reason=invalid_workspace", status_code=303)
+        raise HTTPException(status_code=400, detail=f"Invalid workspace_id '{resolved_ws_id}'")
+
     token_data = _exchange_tiktok_token(code, state)
     access_token = token_data.get("access_token") or ""
     refresh_token = token_data.get("refresh_token") or ""
@@ -740,11 +803,11 @@ def tiktok_oauth_callback(
         except Exception:
             pass
 
-    if workspace_id is not None:
+    if resolved_ws_id is not None:
         existing_store = (
             db.query(MarketplaceStore)
             .filter(
-                MarketplaceStore.workspace_id == workspace_id,
+                MarketplaceStore.workspace_id == resolved_ws_id,
                 MarketplaceStore.platform == "tiktok",
             )
             .first()
@@ -756,14 +819,12 @@ def tiktok_oauth_callback(
                 or existing_name == "TikTok Shop"
                 or existing_name.startswith("TikTok Shop ")
             )
-            # Jika existing name adalah nama asli (bukan placeholder), jangan timpa.
-            # Sebaliknya jika existing name adalah placeholder tapi kita dapat store_name baru dari API (non-placeholder), gunakan itu.
             if not is_placeholder:
                 store_name = existing_name
 
     store = _store_oauth_tokens(
         db,
-        workspace_id=workspace_id,
+        workspace_id=resolved_ws_id,
         platform="tiktok",
         store_name=store_name,
         access_token=access_token,

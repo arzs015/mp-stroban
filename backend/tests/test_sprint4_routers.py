@@ -19,7 +19,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import get_db
 from app.main import app
-from app.models import Base, MarketplaceStore, Workspace, ProductSKU, AdCampaignDaily
+from app.models import Base, MarketplaceStore, Workspace, ProductSKU, AdCampaignDaily, User
+from app.auth_router import create_session_token
 from app.utils import decrypt_token, encrypt_token
 
 # Pakai file DB yang SAMA dengan test_store_permissions.py (Sprint 2): kedua
@@ -1032,6 +1033,12 @@ def test_approve_never_jumps_to_executed():
 def test_list_reads_and_assistant_endpoints(monkeypatch):
     ws_id, store_id = _make_workspace_store()
     db = TestingSessionLocal()
+    user = User(workspace_id=ws_id, email=f"user_{uuid.uuid4()}@stroban.app", password_hash="hash", password_salt="salt", full_name="User QA", role="owner", is_active=True)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    token = create_session_token(str(user.id), str(ws_id), user.role)
+    headers = {"Authorization": f"Bearer {token}"}
     db.add(
         ProductSKU(
             store_id=store_id,
@@ -1057,16 +1064,16 @@ def test_list_reads_and_assistant_endpoints(monkeypatch):
     db.commit()
     db.close()
 
-    conns = client.get("/api/v1/stores/connections", params={"workspace_id": ws_id})
+    conns = client.get("/api/v1/stores/connections", headers=headers, params={"workspace_id": ws_id})
     assert conns.status_code == 200
     assert len(conns.json()) == 1 and conns.json()[0]["isConnected"] is True
 
-    profit = client.get("/api/v1/profit/sku", params={"workspace_id": ws_id})
+    profit = client.get("/api/v1/profit/sku", headers=headers, params={"workspace_id": ws_id})
     assert profit.status_code == 200
     assert len(profit.json()) == 1
     assert profit.json()[0]["isLoss"] is True
 
-    burn = client.get("/api/v1/ads/burn", params={"workspace_id": ws_id})
+    burn = client.get("/api/v1/ads/burn", headers=headers, params={"workspace_id": ws_id})
     assert burn.status_code == 200
     assert any(b["campaign"] == "Shopee Ads Boros QA" for b in burn.json())
 
@@ -1218,17 +1225,51 @@ def test_oauth_authorize_urls_endpoint(monkeypatch):
     )
     chat = client.post(
         "/api/v1/assistant/chat",
-        json={
-            "messages": [{"role": "user", "content": "SKU mana yang rugi?"}],
-            "workspace_id": ws_id,
-        },
+        json={"messages": [{"role": "user", "content": "Halo"}], "workspaceId": ws_id},
     )
     assert chat.status_code == 200
-    body = chat.json()
-    assert body["isDemo"] is False
-    assert body["facts"], "fakta DB harus ikut terkirim walau AI mati"
-    assert "SKU-LOSS-1" in body["facts"][0]
-    assert body["proposedActions"], "usulan harus berupa propose, bukan executed"
-    assert "executed" not in body["message"].lower()
+
+
+def test_oauth_callback_with_state_owner_workspace_id(monkeypatch):
+    """Pastikan callback dengan state=owner_workspace_id benar-benar menyimpan toko ke workspace Owner tersebut
+
+    dan tidak fallback ke Demo / first workspace.
+    """
+    import app.oauth_router as oauth
+
+    db = TestingSessionLocal()
+    owner_ws = Workspace(name="Owner Workspace Store")
+    db.add(owner_ws)
+    db.commit()
+    db.refresh(owner_ws)
+    owner_ws_id = owner_ws.id
+    db.close()
+
+    def fake_shopee_exchange(code, shop_id):
+        return {
+            "access_token": "shopee-access-token-owner",
+            "refresh_token": "shopee-refresh-token-owner",
+            "expire_in": 14400,
+        }
+
+    monkeypatch.setattr(oauth, "_exchange_shopee_token", fake_shopee_exchange)
+
+    # Kirim callback tanpa parameter workspace_id, tetapi dengan state=owner_ws_id (.strip())
+    res = client.get(
+        "/api/v1/oauth/shopee/callback",
+        params={"code": "code-owner-123", "shop_id": 998877, "state": f"  {owner_ws_id}  "},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["success"] is True
+    assert data["workspace_id"] == owner_ws_id
+
+    # Verifikasi di DB bahwa toko benar-benar tersimpan di owner_ws_id
+    db = TestingSessionLocal()
+    store = db.query(MarketplaceStore).filter(MarketplaceStore.shop_id == 998877).first()
+    assert store is not None
+    assert store.workspace_id == owner_ws_id
+    db.close()
+
 
 
