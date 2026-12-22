@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from .database import get_db
+from .auth_router import get_current_user
 from .models import (
     AdCampaignDaily,
     MarketplaceStore,
@@ -23,6 +24,7 @@ from .models import (
     ProductSKU,
     ReturnRefund,
     SettlementFeeLine,
+    User,
     Workspace,
 )
 from .profit import calculate_sku_net_profit
@@ -60,10 +62,19 @@ def _parse_store_ids(raw: Optional[List[str]]) -> List[str]:
 @router.get("/api/v1/stores/connections")
 def list_store_connections(
     workspace_id: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
-    """Status koneksi OAuth tiap toko (tanpa token/password)."""
-    stores = _stores_query(db, workspace_id, None)
+    """Status koneksi OAuth tiap toko (tanpa token/password).
+
+    workspace_id wajib sama dengan workspace milik user yang login;
+    bila dikosongkan, dipaksa ke workspace milik user tersebut.
+    """
+    ws_id = workspace_id or str(current_user.workspace_id)
+    if ws_id != str(current_user.workspace_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="workspace_id tidak boleh berbeda dari workspace user login")
+    stores = _stores_query(db, ws_id, None)
     return [
         {
             "id": s.id,
@@ -146,10 +157,15 @@ def _sku_profit_row(db: Session, sku: ProductSKU, store: Optional[MarketplaceSto
 def sku_profit(
     workspace_id: Optional[str] = Query(None),
     store_id: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
     """Profit bersih per SKU (Decimal) untuk semua toko yang terlihat."""
-    stores = _stores_query(db, workspace_id, store_id)
+    ws_id = workspace_id or str(current_user.workspace_id)
+    if ws_id != str(current_user.workspace_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="workspace_id tidak boleh berbeda dari workspace user login")
+    stores = _stores_query(db, ws_id, store_id)
     out: List[Dict[str, Any]] = []
     for store in stores:
         for sku in db.query(ProductSKU).filter(ProductSKU.store_id == store.id).all():
