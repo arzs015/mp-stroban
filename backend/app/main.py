@@ -74,8 +74,9 @@ app = FastAPI(
 )
 
 # Frontend (Dyad/Vite) berjalan di origin berbeda saat pengembangan lokal.
-# Mengambil allowed origins dari env ALLOWED_ORIGINS (dipisah koma) dan FRONTEND_URL,
+# Mengambil allowed origins dari env CORS_ORIGINS dan ALLOWED_ORIGINS (dipisah koma) dan FRONTEND_URL,
 # serta menyertakan https://stroban-ui.vercel.app dan http://localhost:8080 secara default.
+raw_cors_origins = os.getenv("CORS_ORIGINS", "")
 raw_allowed_origins = os.getenv("ALLOWED_ORIGINS", "")
 frontend_env_url = os.getenv("FRONTEND_URL", "")
 
@@ -88,14 +89,25 @@ default_origins = [
 ]
 
 origins_set = set(default_origins)
-if frontend_env_url:
-    origins_set.add(frontend_env_url.strip().rstrip("/"))
 
-if raw_allowed_origins:
-    for origin in raw_allowed_origins.split(","):
-        clean_origin = origin.strip().rstrip("/")
-        if clean_origin:
-            origins_set.add(clean_origin)
+def _clean_origin(o: str) -> str:
+    cleaned = o.strip().strip("'\"").rstrip("/")
+    return cleaned
+
+if frontend_env_url:
+    clean_fe = _clean_origin(frontend_env_url)
+    if clean_fe:
+        origins_set.add(clean_fe)
+
+for raw_val in [raw_cors_origins, raw_allowed_origins]:
+    if raw_val:
+        for origin in raw_val.split(","):
+            clean_origin = _clean_origin(origin)
+            if clean_origin:
+                origins_set.add(clean_origin)
+
+# Pastikan "https://stroban-ui.vercel.app" selalu ada dan bersih
+origins_set.add("https://stroban-ui.vercel.app")
 
 allowed_origins_list = list(origins_set)
 

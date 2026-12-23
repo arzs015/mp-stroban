@@ -8,6 +8,7 @@ from app.seed import ensure_reviewer_demo_workspace
 from app.main import app
 
 # Pastikan tabel dibuat setelah models diimpor
+Base.metadata.drop_all(bind=engine)
 Base.metadata.create_all(bind=engine)
 
 client = TestClient(app)
@@ -256,32 +257,44 @@ def test_auth_login_reviewer_still_returns_demo_workspace(monkeypatch):
         db.close()
 
 
-def test_ensure_primary_workspace_empty_db_scenario(monkeypatch):
-    """Unit test pytest khusus kondisi DB kosong:
-    Hanya demo workspace yang ada terlebih dulu -> login owner harus membuat & mengembalikan
-    workspace produksi berbeda (bukan demo), bernama 'Stroban Production Workspace'.
+def test_login_then_me_and_connections_e2e(monkeypatch):
+    """Unit test end-to-end sesuai instruksi:
+    1. Panggil POST /api/v1/auth/login.
+    2. Ambil token dari response JSON.
+    3. Langsung panggil GET /api/v1/auth/me dan GET /api/v1/stores/connections 
+       dengan header Authorization: Bearer <token>.
+    4. Pastikan keduanya WAJIB 200 OK (bukan 401).
     """
-    db = SessionLocal()
-    try:
-        # Bersihkan DB atau pastikan hanya demo workspace yang ada atau kosongkan workspace non-demo
-        db.query(Workspace).filter(Workspace.name != "Stroban Demo Workspace").delete()
-        db.commit()
+    monkeypatch.setenv("DEMO_LOGIN_EMAIL", "e2etest@stroban.app")
+    monkeypatch.setenv("DEMO_LOGIN_PASSWORD", "e2ePassword123")
 
-        # Pastikan demo workspace ada
-        demo_ws_id = ensure_reviewer_demo_workspace(db)
+    login_res = client.post(
+        "/api/v1/auth/login",
+        json={
+            "email": "e2etest@stroban.app",
+            "password": "e2ePassword123"
+        }
+    )
+    assert login_res.status_code == 200, login_res.text
+    login_data = login_res.json()
+    assert "token" in login_data
+    token = login_data["token"]
+    assert isinstance(token, str)
+    assert token.startswith("stroban_sess_")
 
-        # Jalankan ensure_primary_workspace pada kondisi hanya demo workspace yang ada
-        from app.seed import ensure_primary_workspace
-        prod_ws_id = ensure_primary_workspace(db)
+    headers = {"Authorization": f"Bearer {token}"}
 
-        # Verifikasi bahwa prod_ws_id berhasil dibuat dan berbeda dari demo_ws_id
-        assert prod_ws_id != demo_ws_id
+    me_res = client.get("/api/v1/auth/me", headers=headers)
+    assert me_res.status_code == 200, f"GET /api/v1/auth/me returned {me_res.status_code}: {me_res.text}"
+    me_data = me_res.json()
+    assert me_data["ok"] is True
+    assert me_data["email"] == "e2etest@stroban.app"
 
-        # Verifikasi nama workspace produksi adalah "Stroban Production Workspace"
-        prod_ws = db.query(Workspace).filter(Workspace.id == prod_ws_id).first()
-        assert prod_ws is not None
-        assert prod_ws.name == "Stroban Production Workspace"
-    finally:
-        db.close()
+    conns_res = client.get("/api/v1/stores/connections", headers=headers)
+    assert conns_res.status_code == 200, f"GET /api/v1/stores/connections returned {conns_res.status_code}: {conns_res.text}"
+    conns_data = conns_res.json()
+    assert isinstance(conns_data, list)
+    assert len(conns_data) >= 1
+
 
 

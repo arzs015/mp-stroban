@@ -26,10 +26,11 @@ SESSION_TOKEN_PREFIX = "stroban_sess_"
 SESSION_TTL_SECONDS = 8 * 60 * 60  # 8 jam
 
 _SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "")
-TOKEN_SIGNING_KEY = (
-    _SESSION_SECRET_KEY.encode("utf-8")
-    if _SESSION_SECRET_KEY
-    else ENCRYPTION_KEY.encode("utf-8")
+_raw_signing_key = _SESSION_SECRET_KEY if _SESSION_SECRET_KEY else ENCRYPTION_KEY
+TOKEN_SIGNING_KEY: bytes = (
+    _raw_signing_key.encode("utf-8")
+    if isinstance(_raw_signing_key, str)
+    else _raw_signing_key
 )
 def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
