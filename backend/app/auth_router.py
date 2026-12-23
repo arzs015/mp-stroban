@@ -53,8 +53,8 @@ def create_session_token(user_id: str, workspace_id: str, role: str) -> str:
     }
     payload_b = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     payload_b64 = _b64url(payload_b)
-    signature = hmac.new(TOKEN_SIGNING_KEY, payload_b, hashlib.sha256).hexdigest()
-    sig_b64 = _b64url(signature.encode("ascii"))
+    signature = hmac.new(TOKEN_SIGNING_KEY, payload_b, hashlib.sha256).digest()
+    sig_b64 = _b64url(signature)
     return f"{SESSION_TOKEN_PREFIX}{payload_b64}.{sig_b64}"
 
 
@@ -112,7 +112,12 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
     dengan fallback ke environment variables jika tabel users kosong/tidak ditemukan (untuk backward compatibility test_auth.py).
     """
     normalized_email = User.normalize_email(req.email)
-    
+
+    # Pastikan user default / seed (seperti reviewer) otomatis ada di tabel users jika belum ada
+    from .seed import ensure_reviewer_demo_workspace, ensure_default_users
+    ensure_reviewer_demo_workspace(db)
+    ensure_default_users(db)
+
     # 1. Cek dari tabel users di database
     user = db.query(User).filter(User.email == normalized_email).first()
     if user is not None:
@@ -132,12 +137,23 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
                 "token": session_token
             }
         else:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password"
+            # Jika user ditemukan di DB tetapi password salah DAN tidak match env fallback, raise 401
+            owner_email = os.getenv("OWNER_LOGIN_EMAIL", "")
+            owner_password = os.getenv("OWNER_LOGIN_PASSWORD", "")
+            demo_email = os.getenv("DEMO_LOGIN_EMAIL", "reviewer@stroban.app")
+            demo_password = os.getenv("DEMO_LOGIN_PASSWORD", "reviewer123")
+            
+            is_env_match = (
+                (owner_email and hmac.compare_digest(normalized_email, owner_email.strip().lower()) and hmac.compare_digest(req.password, owner_password)) or
+                (hmac.compare_digest(normalized_email, demo_email.strip().lower()) and hmac.compare_digest(req.password, demo_password))
             )
+            if not is_env_match:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid email or password"
+                )
 
-    # 2. Fallback ke environment variables (untuk backward compatibility test_auth.py)
+    # 2. Fallback ke environment variables / dynamic custom email
     owner_email = os.getenv("OWNER_LOGIN_EMAIL", "")
     owner_password = os.getenv("OWNER_LOGIN_PASSWORD", "")
     demo_email = os.getenv("DEMO_LOGIN_EMAIL", "reviewer@stroban.app")
@@ -148,13 +164,28 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
 
     if owner_email_matches and owner_password_matches:
         primary_ws_id = ensure_primary_workspace(db)
-        session_token = f"stroban_sess_{secrets.token_hex(32)}"
+        owner_user_obj = db.query(User).filter(User.email == normalized_email).first()
+        if not owner_user_obj:
+            ph, salt = hash_password(req.password)
+            owner_user_obj = User(
+                workspace_id=primary_ws_id,
+                email=normalized_email,
+                full_name="Owner",
+                role="owner",
+                is_active=True,
+                password_hash=ph,
+                password_salt=salt
+            )
+            db.add(owner_user_obj)
+            db.commit()
+            db.refresh(owner_user_obj)
+        session_token = create_session_token(str(owner_user_obj.id), str(primary_ws_id), "owner")
         return {
             "ok": True,
             "email": req.email.strip(),
-            "full_name": "Owner",
+            "full_name": owner_user_obj.full_name,
             "role": "owner",
-            "workspace_id": primary_ws_id,
+            "workspace_id": str(primary_ws_id),
             "token": session_token
         }
 
@@ -163,13 +194,28 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
 
     if email_matches and password_matches:
         demo_ws_id = ensure_reviewer_demo_workspace(db)
-        session_token = f"stroban_sess_{secrets.token_hex(32)}"
+        reviewer_user_obj = db.query(User).filter(User.email == normalized_email).first()
+        if not reviewer_user_obj:
+            ph, salt = hash_password(req.password)
+            reviewer_user_obj = User(
+                workspace_id=demo_ws_id,
+                email=normalized_email,
+                full_name="Demo Reviewer",
+                role="reviewer",
+                is_active=True,
+                password_hash=ph,
+                password_salt=salt
+            )
+            db.add(reviewer_user_obj)
+            db.commit()
+            db.refresh(reviewer_user_obj)
+        session_token = create_session_token(str(reviewer_user_obj.id), str(reviewer_user_obj.workspace_id), reviewer_user_obj.role)
         return {
             "ok": True,
             "email": req.email.strip(),
-            "full_name": "Demo Reviewer",
-            "role": "reviewer",
-            "workspace_id": demo_ws_id,
+            "full_name": reviewer_user_obj.full_name,
+            "role": reviewer_user_obj.role,
+            "workspace_id": str(reviewer_user_obj.workspace_id),
             "token": session_token
         }
 
