@@ -270,8 +270,8 @@ def ensure_default_users(db: Session) -> None:
             .first()
         )
         if existing_owner:
-            # Jika user owner saat ini masih terhubung ke "Stroban Demo Workspace", perbarui workspace_id-nya ke primary_ws_id
-            if str(existing_owner.workspace_id) == demo_ws_id:
+            owner_ws = db.query(Workspace).filter(Workspace.id == existing_owner.workspace_id).first()
+            if str(existing_owner.workspace_id) == str(demo_ws_id) or (owner_ws is not None and owner_ws.name == "Stroban Demo Workspace"):
                 existing_owner.workspace_id = primary_ws_id
             existing_owner.email = owner_email
         else:
