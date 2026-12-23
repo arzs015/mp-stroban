@@ -9,6 +9,7 @@
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from decimal import Decimal
+import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -42,9 +43,18 @@ def _num(value: Any) -> float:
 def _stores_query(db: Session, workspace_id: Optional[str], store_id: Optional[str]):
     query = db.query(MarketplaceStore)
     if workspace_id:
-        query = query.filter(MarketplaceStore.workspace_id == workspace_id)
+        # Konversi workspace_id ke string atau objek UUID jika diperlukan, atau bandingkan dengan cast/string representation
+        try:
+            uuid_obj = uuid.UUID(str(workspace_id))
+            query = query.filter((MarketplaceStore.workspace_id == workspace_id) | (MarketplaceStore.workspace_id == uuid_obj))
+        except ValueError:
+            query = query.filter(MarketplaceStore.workspace_id == workspace_id)
     if store_id:
-        query = query.filter(MarketplaceStore.id == store_id)
+        try:
+            store_uuid_obj = uuid.UUID(str(store_id))
+            query = query.filter((MarketplaceStore.id == store_id) | (MarketplaceStore.id == store_uuid_obj))
+        except ValueError:
+            query = query.filter(MarketplaceStore.id == store_id)
     return query.all()
 
 
@@ -184,6 +194,7 @@ def dashboard_summary(
     granularity: Optional[str] = Query(None, description="day|month"),
     start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """Endpoint agregasi dashboard: GMV, total orders, total qty sold, series, by_store (Decimal NUMERIC(18,2)).
@@ -192,6 +203,10 @@ def dashboard_summary(
     Tanpa keduanya -> semua toko dalam workspace. Semua ``store_ids`` wajib
     milik workspace aktif; ID asing -> 404 (tanpa membocorkan toko tenant lain).
     """
+    if str(workspace_id) != str(current_user.workspace_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="workspace_id tidak boleh berbeda dari workspace user login")
+
     ws = db.query(Workspace).filter(Workspace.id == workspace_id).first()
     if ws is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Workspace '{workspace_id}' not found")

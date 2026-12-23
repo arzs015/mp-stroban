@@ -144,7 +144,11 @@ def cleanup_real_stores_from_demo_workspace(db: Session) -> None:
     if not real_stores:
         return
 
-    # Jika ada toko real tapi owner_ws belum ada, buatkan workspace produksi untuk owner
+    # Jika ada toko real tapi owner_ws belum ada, pastikan menggunakan ensure_primary_workspace agar sama persis
+    if not owner_ws:
+        primary_id = ensure_primary_workspace(db)
+        owner_ws = db.query(Workspace).filter(Workspace.id == primary_id).first()
+    
     if not owner_ws:
         owner_ws = Workspace(name="Stroban Production Workspace")
         db.add(owner_ws)
@@ -199,9 +203,19 @@ def cleanup_real_stores_from_demo_workspace(db: Session) -> None:
 def ensure_primary_workspace(db: Session) -> str:
     """Membuat atau memastikan keberadaan workspace utama/produksi ('Stroban Production Workspace')
     yang terpisah dari 'Stroban Demo Workspace' (selalu memfilter Workspace.name != 'Stroban Demo Workspace').
-    Jika belum ada workspace produksi selain demo, buat workspace baru bernama 'Stroban Production Workspace'.
+    Jika user owner sudah ada dan memiliki workspace produksi, gunakan workspace tersebut agar konsisten.
     Mengembalikan workspace_id (string UUID).
     """
+    owner_email = os.getenv("OWNER_LOGIN_EMAIL", "").strip().lower()
+    if owner_email:
+        owner_user = db.query(User).filter(User.email == owner_email).first()
+        if owner_user and owner_user.workspace_id:
+            demo_ws = db.query(Workspace).filter(Workspace.name == "Stroban Demo Workspace").first()
+            if not demo_ws or str(owner_user.workspace_id) != str(demo_ws.id):
+                ws_check = db.query(Workspace).filter(Workspace.id == owner_user.workspace_id).first()
+                if ws_check and ws_check.name != "Stroban Demo Workspace":
+                    return str(ws_check.id)
+
     ws_name = "Stroban Production Workspace"
     
     # Cek apakah ada workspace produksi (selain "Stroban Demo Workspace")
