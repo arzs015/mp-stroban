@@ -2,14 +2,32 @@ import pytest
 import os
 from datetime import datetime, timezone, timedelta
 from fastapi.testclient import TestClient
-from app.models import Workspace, MarketplaceStore
-from app.database import SessionLocal, Base, engine
-from app.seed import ensure_reviewer_demo_workspace
-from app.main import app
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
-# Pastikan tabel dibuat setelah models diimpor
-Base.metadata.drop_all(bind=engine)
-Base.metadata.create_all(bind=engine)
+from app.main import app
+from app.database import get_db
+from app.models import Base, Workspace, MarketplaceStore, User, Order, OrderItem, ReturnRefund, SettlementFeeLine, AdCampaignDaily, AffiliateCommission, ApprovalAction, AuditLog
+from app.seed import ensure_reviewer_demo_workspace
+
+SQLALCHEMY_DATABASE_URL = "sqlite:///./test_db_auth_strict.db"
+engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+def override_get_db():
+    db = TestingSessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+@pytest.fixture(autouse=True, scope="function")
+def setup_database():
+    Base.metadata.create_all(bind=engine)
+    app.dependency_overrides[get_db] = override_get_db
+    yield
+    Base.metadata.drop_all(bind=engine)
+    app.dependency_overrides.clear()
 
 client = TestClient(app)
 
@@ -92,7 +110,7 @@ def test_reviewer_workspace_separation():
     """Memastikan workspace reviewer ('Stroban Demo Workspace') terpisah
     dan tidak menyentuh atau mencampur data toko live/utama.
     """
-    db = SessionLocal()
+    db = TestingSessionLocal()
     try:
         demo_ws_id = ensure_reviewer_demo_workspace(db)
         
@@ -122,7 +140,7 @@ def test_cleanup_real_stores_migrates_to_owner_and_keeps_demo_clean():
     3. Cleanup aman & idempoten (bisa dijalankan berulang kali tanpa error atau kehilangan data).
     """
     from app.seed import cleanup_real_stores_from_demo_workspace, ensure_reviewer_demo_workspace, ensure_primary_workspace
-    db = SessionLocal()
+    db = TestingSessionLocal()
     try:
         demo_ws_id = ensure_reviewer_demo_workspace(db)
         demo_ws = db.query(Workspace).filter(Workspace.id == demo_ws_id).first()
@@ -198,7 +216,7 @@ def test_auth_login_owner_success(monkeypatch):
     assert len(data["token"]) > 10
 
     # Verify workspace_id is NOT the demo workspace ID
-    db = SessionLocal()
+    db = TestingSessionLocal()
     try:
         # Get demo workspace ID (ensure it exists)
         from app.seed import ensure_reviewer_demo_workspace
@@ -246,7 +264,7 @@ def test_auth_login_reviewer_still_returns_demo_workspace(monkeypatch):
     assert len(data["workspace_id"]) > 0
 
     # Verify workspace_id corresponds to demo workspace
-    db = SessionLocal()
+    db = TestingSessionLocal()
     try:
         from app.seed import ensure_reviewer_demo_workspace
         demo_ws_id = ensure_reviewer_demo_workspace(db)

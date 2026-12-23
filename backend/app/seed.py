@@ -105,93 +105,77 @@ def ensure_reviewer_demo_workspace(db: Session) -> str:
 
 def cleanup_real_stores_from_demo_workspace(db: Session) -> None:
     """Helper/fungsi cleanup satu kali yang aman & idempoten:
-    1. Menemukan workspace milik Demo ('Stroban Demo Workspace') dan workspace milik Owner
-       (berdasarkan OWNER_LOGIN_EMAIL env atau user role='owner' atau workspace produksi selain demo).
-    2. Jika ada toko di 'Stroban Demo Workspace' yang namanya BUKAN 'Stroban Demo Shopee' atau
-       'Stroban Demo TikTok' (misal 'STROBAN', 'strobanjogja', dll.), pindahkan store.workspace_id
-       serta seluruh orders / products / ads / approvals terkait ke workspace milik Owner.
-    3. Pastikan tidak ada data demo ('Stroban Demo Shopee' & 'Stroban Demo TikTok') yang ikut
-       pindah ke Owner dan tidak ada data real yang terhapus.
+    1. Menemukan workspace milik Demo ('Stroban Demo Workspace') dan workspace milik Owner.
+    2. Pindahkan toko real (yang BUKAN demo/dummy) dari 'Stroban Demo Workspace' ke workspace Owner.
+    3. Skip semua toko yang memiliki store_code / external_shop_id berawalan 'DEMO-' (case-insensitive)
+       ATAU nama mengandung "demo" (case-insensitive), selain nama 'Stroban Demo Shopee' / 'Stroban Demo TikTok'.
+    4. Jika ada toko dummy yang sebelumnya terlanjur ikut pindah ke workspace Owner, kembalikan ke 'Stroban Demo Workspace'.
     """
     demo_ws = db.query(Workspace).filter(Workspace.name == "Stroban Demo Workspace").first()
     if not demo_ws:
         return
 
-    # Tentukan workspace milik owner
-    owner_email = os.getenv("OWNER_LOGIN_EMAIL", "").strip().lower()
-    owner_user = None
-    if owner_email:
-        owner_user = db.query(User).filter(User.email == owner_email).first()
-
-    owner_ws = None
-    if owner_user and owner_user.workspace_id and str(owner_user.workspace_id) != str(demo_ws.id):
-        owner_ws = db.query(Workspace).filter(Workspace.id == owner_user.workspace_id).first()
-
-    if not owner_ws:
-        owner_by_role = db.query(User).filter(User.role == "owner", User.workspace_id != demo_ws.id).first()
-        if owner_by_role:
-            owner_ws = db.query(Workspace).filter(Workspace.id == owner_by_role.workspace_id).first()
-
-    if not owner_ws:
-        owner_ws = db.query(Workspace).filter(Workspace.name != "Stroban Demo Workspace").first()
-
-    # Cari toko real di dalam Stroban Demo Workspace
-    real_stores = db.query(MarketplaceStore).filter(
-        MarketplaceStore.workspace_id == demo_ws.id,
-        ~MarketplaceStore.store_name.in_(["Stroban Demo Shopee", "Stroban Demo TikTok"])
-    ).all()
-
-    if not real_stores:
-        return
-
-    # Jika ada toko real tapi owner_ws belum ada, pastikan menggunakan ensure_primary_workspace agar sama persis
-    if not owner_ws:
-        primary_id = ensure_primary_workspace(db)
-        owner_ws = db.query(Workspace).filter(Workspace.id == primary_id).first()
-    
+    primary_id = ensure_primary_workspace(db)
+    owner_ws = db.query(Workspace).filter(Workspace.id == primary_id).first()
     if not owner_ws:
         owner_ws = Workspace(name="Stroban Production Workspace")
         db.add(owner_ws)
         db.flush()
 
+    misplaced_demo_stores = db.query(MarketplaceStore).filter(
+        MarketplaceStore.workspace_id != demo_ws.id
+    ).all()
+    for ds in misplaced_demo_stores:
+        name_lower = (ds.store_name or "").lower()
+        code_lower = (getattr(ds, "store_code", None) or "").lower()
+        ext_id = str(getattr(ds, "external_shop_id", None) or "").lower()
+        if (
+            name_lower in ["strobandemo shopee", "strobandemo tiktok", "stroban demo shopee", "stroban demo tiktok"]
+            or "demo" in name_lower
+            or code_lower.startswith("demo-")
+            or ext_id.startswith("demo-")
+        ):
+            ds.workspace_id = demo_ws.id
+            db.flush()
+
+    all_demo_ws_stores = db.query(MarketplaceStore).filter(
+        MarketplaceStore.workspace_id == demo_ws.id
+    ).all()
+
+    real_stores = []
+    for store in all_demo_ws_stores:
+        s_name = (store.store_name or "").strip()
+        s_name_lower = s_name.lower()
+        s_code = (getattr(store, "store_code", None) or "").lower()
+        s_ext = str(getattr(store, "external_shop_id", None) or "").lower()
+
+        is_official_demo = s_name in ["Stroban Demo Shopee", "Stroban Demo TikTok"]
+        has_demo_keyword = "demo" in s_name_lower or s_code.startswith("demo-") or s_ext.startswith("demo-")
+
+        if is_official_demo or has_demo_keyword:
+            continue
+        else:
+            real_stores.append(store)
+
+    if not real_stores:
+        return
+
     print(f"Cleanup: Found {len(real_stores)} real store(s) in Stroban Demo Workspace. Moving to owner workspace ({owner_ws.name})...")
     for store in real_stores:
         store.workspace_id = owner_ws.id
 
-        # 1. Pindahkan Order terkait store ini (melalui join store_id)
-        db.query(Order).filter(
-            Order.store_id == store.id
-        ).update({"store_id": store.id}, synchronize_session=False) # Order terhubung via store_id, dan store sudah pindah workspace_id
-
-        # 2. Pindahkan ProductSKU terkait store ini
-        db.query(ProductSKU).filter(
-            ProductSKU.store_id == store.id
-        ).update({"store_id": store.id}, synchronize_session=False)
-
-        # 3. Pindahkan AdCampaignDaily terkait store ini
-        db.query(AdCampaignDaily).filter(
-            AdCampaignDaily.store_id == store.id
-        ).update({"store_id": store.id}, synchronize_session=False)
-
-        # 4. Pindahkan ApprovalAction terkait store ini yang masih ada di demo workspace
+        db.query(Order).filter(Order.store_id == store.id).update({"store_id": store.id}, synchronize_session=False)
+        db.query(ProductSKU).filter(ProductSKU.store_id == store.id).update({"store_id": store.id}, synchronize_session=False)
+        db.query(AdCampaignDaily).filter(AdCampaignDaily.store_id == store.id).update({"store_id": store.id}, synchronize_session=False)
         db.query(ApprovalAction).filter(
             ApprovalAction.store_id == store.id,
             ApprovalAction.workspace_id == demo_ws.id
         ).update({"workspace_id": owner_ws.id}, synchronize_session=False)
 
-    # Pastikan ApprovalAction yang berasal dari "Stroban Demo Shopee" / "DEMO-SHP-01" atau toko demo TETAP berada di Stroban Demo Workspace
     demo_stores = db.query(MarketplaceStore).filter(
-        MarketplaceStore.store_name.in_(["Stroban Demo Shopee", "Stroban Demo TikTok"])
+        MarketplaceStore.workspace_id == demo_ws.id
     ).all()
     demo_store_ids = [ds.id for ds in demo_stores]
-    if demo_store_ids:
-        for ds in demo_stores:
-            ds.workspace_id = demo_ws.id
-        db.query(ApprovalAction).filter(
-            ApprovalAction.store_id.in_(demo_store_ids)
-        ).update({"workspace_id": demo_ws.id}, synchronize_session=False)
-
-    # Juga amankan ApprovalAction berdasarkan payload atau idempotency_key demo (seperti DEMO-SHP-01) agar tetap di demo workspace
     if demo_store_ids:
         db.query(ApprovalAction).filter(
             ApprovalAction.store_id.in_(demo_store_ids)
@@ -202,8 +186,7 @@ def cleanup_real_stores_from_demo_workspace(db: Session) -> None:
 
 def ensure_primary_workspace(db: Session) -> str:
     """Membuat atau memastikan keberadaan workspace utama/produksi ('Stroban Production Workspace')
-    yang terpisah dari 'Stroban Demo Workspace' (selalu memfilter Workspace.name != 'Stroban Demo Workspace').
-    Jika user owner sudah ada dan memiliki workspace produksi, gunakan workspace tersebut agar konsisten.
+    secara deterministik tanpa query .first() acak.
     Mengembalikan workspace_id (string UUID).
     """
     owner_email = os.getenv("OWNER_LOGIN_EMAIL", "").strip().lower()
@@ -216,15 +199,13 @@ def ensure_primary_workspace(db: Session) -> str:
                 if ws_check and ws_check.name != "Stroban Demo Workspace":
                     return str(ws_check.id)
 
-    ws_name = "Stroban Production Workspace"
-    
-    # Cek apakah ada workspace produksi (selain "Stroban Demo Workspace")
-    other_ws = db.query(Workspace).filter(Workspace.name != "Stroban Demo Workspace").first()
-    if other_ws:
-        return str(other_ws.id)
+    for prod_name in ["Stroban Production Workspace", "Demo Multi-Store Workspace"]:
+        ws = db.query(Workspace).filter(Workspace.name == prod_name).first()
+        if ws:
+            return str(ws.id)
 
     print("Creating Stroban Production Workspace for owner...")
-    ws = Workspace(name=ws_name)
+    ws = Workspace(name="Stroban Production Workspace")
     db.add(ws)
     db.commit()
     return str(ws.id)

@@ -19,15 +19,15 @@ def override_get_db():
     finally:
         db.close()
 
-app.dependency_overrides[get_db] = override_get_db
-
 client = TestClient(app)
 
 @pytest.fixture(autouse=True, scope="function")
 def setup_db():
     Base.metadata.create_all(bind=engine)
+    app.dependency_overrides[get_db] = override_get_db
     yield
     Base.metadata.drop_all(bind=engine)
+    app.dependency_overrides.clear()
 
 def test_tenant_isolation_strict_workspace_security():
     """Memverifikasi bahwa Owner A, Owner B, dan Akun Demo (reviewer) tidak bisa saling melihat toko/data satu sama lain:
