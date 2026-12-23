@@ -229,11 +229,11 @@ def ensure_default_users(db: Session) -> None:
     """
     demo_ws_id = ensure_reviewer_demo_workspace(db)
 
-    demo_email = os.getenv("DEMO_LOGIN_EMAIL", "reviewer@stroban.id").strip().lower()
-    demo_password = os.getenv("DEMO_LOGIN_PASSWORD", "inipASSword123")
+    demo_email = os.getenv("DEMO_LOGIN_EMAIL", "reviewer@stroban.app").strip().lower()
+    demo_password = os.getenv("DEMO_LOGIN_PASSWORD", "reviewer123")
 
     existing_demo = (
-        db.query(User).filter(User.email == demo_email, User.workspace_id == demo_ws_id).first()
+        db.query(User).filter(User.email == demo_email).first()
     )
     if not existing_demo:
         password_hash, password_salt = hash_password(demo_password)
@@ -249,6 +249,14 @@ def ensure_default_users(db: Session) -> None:
             )
         )
         db.flush()
+    else:
+        existing_demo.workspace_id = demo_ws_id
+        existing_demo.role = "reviewer"
+        existing_demo.is_active = True
+        password_hash, password_salt = hash_password(demo_password)
+        existing_demo.password_hash = password_hash
+        existing_demo.password_salt = password_salt
+        db.flush()
 
     owner_email = os.getenv("OWNER_LOGIN_EMAIL", "").strip().lower()
     owner_password = os.getenv("OWNER_LOGIN_PASSWORD", "").strip()
@@ -263,7 +271,7 @@ def ensure_default_users(db: Session) -> None:
         )
         if existing_owner:
             # Jika user owner saat ini masih terhubung ke "Stroban Demo Workspace", perbarui workspace_id-nya ke primary_ws_id
-            if str(existing_owner.workspace_id) == demo_ws_id or existing_owner.workspace.name == "Stroban Demo Workspace":
+            if str(existing_owner.workspace_id) == demo_ws_id:
                 existing_owner.workspace_id = primary_ws_id
             existing_owner.email = owner_email
         else:
