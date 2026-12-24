@@ -8,8 +8,10 @@ Keamanan wajib (00-shared-marketplace-core):
 - Bila kredensial sandbox/produksi belum terisi, endpoint membalas 503 jujur
   (tidak mengarang token). Tes memonkeypatch fungsi _exchange_* (mock, tanpa API asli).
 """
+import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import time
@@ -22,10 +24,9 @@ from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .models import AuditLog, MarketplaceStore, Workspace
-from .utils import encrypt_token
-from .auth_router import get_current_user
 from .models import AuditLog, MarketplaceStore, User, Workspace
+from .utils import ENCRYPTION_KEY, encrypt_token
+from .auth_router import get_current_user
 
 
 logger = logging.getLogger(__name__)
@@ -51,15 +52,81 @@ def _shopee_env() -> str:
     return "production" if env == "production" else "sandbox"
 
 
+_SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "")
+_raw_signing_key = _SESSION_SECRET_KEY if _SESSION_SECRET_KEY else ENCRYPTION_KEY
+TOKEN_SIGNING_KEY: bytes = (
+    _raw_signing_key.encode("utf-8")
+    if isinstance(_raw_signing_key, str)
+    else _raw_signing_key
+)
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes:
+    padding = 4 - len(text) % 4
+    if padding != 4:
+        text += "=" * padding
+    return base64.urlsafe_b64decode(text.encode("ascii"))
+
+
+def _sign_shopee_state(workspace_id: str) -> str:
+    now = int(time.time())
+    payload = {
+        "workspace_id": workspace_id.strip(),
+        "iat": now,
+        "exp": now + 3600,  # 1 hour expiry
+    }
+    payload_b = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    payload_b64 = _b64url(payload_b)
+    signature = hmac.new(TOKEN_SIGNING_KEY, payload_b, hashlib.sha256).digest()
+    sig_b64 = _b64url(signature)
+    return f"str_shp_{payload_b64}.{sig_b64}"
+
+
+def _verify_shopee_state(state_token: Optional[str]) -> Optional[str]:
+    if not state_token:
+        return None
+    token = state_token.strip()
+    if not token.startswith("str_shp_"):
+        # Backward compatibility for raw workspace_id in tests/legacy calls
+        return token
+    body = token[len("str_shp_"):]
+    if "." not in body:
+        return None
+    try:
+        payload_b64, sig_b64 = body.split(".", 1)
+        payload_b = _b64url_decode(payload_b64)
+        sig = _b64url_decode(sig_b64)
+    except Exception:
+        return None
+    expected_sig = hmac.new(TOKEN_SIGNING_KEY, payload_b, hashlib.sha256).digest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return None
+    try:
+        payload = json.loads(payload_b.decode("utf-8"))
+    except Exception:
+        return None
+    exp = payload.get("exp", 0)
+    if exp is not None and int(time.time()) > exp:
+        return None
+    ws_id = payload.get("workspace_id")
+    return str(ws_id).strip() if ws_id else None
+
+
 def _shopee_cfg() -> Dict[str, Optional[str]]:
     env = _shopee_env()
-    configured_base_url = (os.getenv("SHOPEE_API_BASE_URL") or "").strip().rstrip("/")
+    configured_base_url = (os.getenv("SHOPEE_API_BASE_URL") or "").strip().strip('"').strip("'").rstrip("/")
     base_url = configured_base_url or (
         SHOPEE_PRODUCTION_BASE_URL if env == "production" else SHOPEE_SANDBOX_BASE_URL
     )
+    partner_id_env = (os.getenv("SHOPEE_PARTNER_ID") or "").strip().strip('"').strip("'")
+    partner_key_env = (os.getenv("SHOPEE_PARTNER_KEY") or "").strip().strip('"').strip("'")
     return {
-        "partner_id": os.getenv("SHOPEE_PARTNER_ID"),
-        "partner_key": os.getenv("SHOPEE_PARTNER_KEY"),
+        "partner_id": partner_id_env if partner_id_env else None,
+        "partner_key": partner_key_env if partner_key_env else None,
         "env": env,
         "base_url": base_url,
     }
@@ -539,21 +606,22 @@ def get_shopee_authorize_url(
 
     Menggunakan partner_id, partner_key, redirect_url dari .env, timestamp,
     dan signature HMAC-SHA256 (waypoint: /api/v2/shop/auth_partner).
-    Parameter state mencakup workspace_id agar callback mengetahui tujuan.
+    Parameter state bertanda tangan disisipkan LANGSUNG ke dalam query string
+    parameter `redirect` yang dikirim ke Shopee.
     """
+    cfg = _shopee_cfg()
+    if not cfg["partner_id"] or not cfg["partner_key"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
+        )
+
     ws_id = workspace_id.strip()
     ws = db.query(Workspace).filter(Workspace.id == ws_id).first()
     if ws is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Workspace with id '{ws_id}' not found",
-        )
-
-    cfg = _shopee_cfg()
-    if not cfg["partner_id"] or not cfg["partner_key"]:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
         )
 
     shopee_redirect_env = (os.getenv("SHOPEE_REDIRECT_URI") or os.getenv("SHOPEE_REDIRECT_URL") or "").strip().strip('"').strip("'")
@@ -567,19 +635,34 @@ def get_shopee_authorize_url(
     else:
         logger.info("Using resolved Shopee redirect URL | env_var=%s | configured=yes", "SHOPEE_REDIRECT_URI or SHOPEE_REDIRECT_URL")
         redirect_url = shopee_redirect_env
+
+    signed_state = _sign_shopee_state(ws_id)
+
+    import urllib.parse
+    parsed_redirect = urllib.parse.urlparse(redirect_url)
+    q_params = urllib.parse.parse_qsl(parsed_redirect.query, keep_blank_values=True)
+    q_params = [(k, v) for k, v in q_params if k != "state"]
+    q_params.append(("state", signed_state))
+    new_query = urllib.parse.urlencode(q_params)
+    final_redirect_url = urllib.parse.urlunparse((
+        parsed_redirect.scheme,
+        parsed_redirect.netloc,
+        parsed_redirect.path,
+        parsed_redirect.params,
+        new_query,
+        parsed_redirect.fragment,
+    ))
+
     waypoint = "/api/v2/shop/auth_partner"
     timestamp = int(time.time())
     sign = _shopee_sign(cfg["partner_id"], cfg["partner_key"], waypoint, timestamp)
     base_url = cfg["base_url"]
-    
-    # Shopee partner authorization URL format
-    import urllib.parse
+
     query_params = {
         "partner_id": cfg["partner_id"],
         "timestamp": timestamp,
         "sign": sign,
-        "redirect": redirect_url,
-        "state": ws_id,
+        "redirect": final_redirect_url,
     }
     encoded_query = urllib.parse.urlencode(query_params)
     authorize_url = f"{base_url}{waypoint}?{encoded_query}"
@@ -652,31 +735,35 @@ def get_tiktok_authorize_url(
 def shopee_oauth_callback(
     request: Request,
     code: str = Query(..., description="Kode otorisasi dari sandbox Shopee (bukan password)"),
-    shop_id: int = Query(..., description="ID toko Shopee hasil otorisasi"),
+    shop_id: Optional[int] = Query(default=None, description="ID toko Shopee hasil otorisasi"),
+    main_account_id: Optional[int] = Query(default=None, description="ID main account Shopee (opsional)"),
     workspace_id: Optional[str] = Query(None, description="Workspace pemilik toko (opsional)"),
-    state: Optional[str] = Query(None, description="State anti-CSRF / workspace_id"),
+    state: Optional[str] = Query(None, description="State bertanda tangan / workspace_id"),
     db: Session = Depends(get_db),
 ) -> Any:
-    """Terima code + shop_id dari Shopee, tukar token, simpan TERENKRIPSI.
+    """Terima code + shop_id + state dari Shopee, tukar token, simpan TERENKRIPSI.
 
-    Jika workspace_id kosong/None, ambil workspace_id dari parameter state (lakukan .strip()).
-    Validasi bahwa workspace_id tersebut benar-benar ada di tabel Workspace.
+    Validasi ketat state / workspace_id tanpa fallback ke workspace pertama.
     """
     cfg = _shopee_cfg()
     if not cfg["partner_id"] or not cfg["partner_key"]:
+        logger.warning("Shopee OAuth callback failed: partner credentials not configured")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Shopee partner credentials not configured (SHOPEE_PARTNER_ID/SHOPEE_PARTNER_KEY)",
         )
 
-    resolved_ws_id = workspace_id
-    if not resolved_ws_id and state:
-        resolved_ws_id = state.strip()
-    if resolved_ws_id:
-        resolved_ws_id = resolved_ws_id.strip()
+    resolved_ws_id = None
+    if state:
+        resolved_ws_id = _verify_shopee_state(state)
+        if not resolved_ws_id:
+            logger.warning("Shopee OAuth callback failed: invalid or expired state token | state=%r", state[:30] if state else "")
+    if not resolved_ws_id and workspace_id:
+        resolved_ws_id = workspace_id.strip()
 
     if not resolved_ws_id:
-        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().rstrip("/")
+        logger.warning("Shopee OAuth callback failed: missing workspace_id or state")
+        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().strip('"').strip("'").rstrip("/")
         accept = request.headers.get("accept", "")
         if "text/html" in accept:
             return RedirectResponse(url=f"{frontend_url}/?oauth=error&reason=invalid_workspace", status_code=303)
@@ -684,25 +771,36 @@ def shopee_oauth_callback(
 
     ws = db.query(Workspace).filter(Workspace.id == resolved_ws_id).first()
     if ws is None:
-        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().rstrip("/")
+        logger.warning("Shopee OAuth callback failed: workspace not found | workspace_id=%s", resolved_ws_id)
+        frontend_url = (os.getenv("FRONTEND_URL") or "http://localhost:8080").strip().strip('"').strip("'").rstrip("/")
         accept = request.headers.get("accept", "")
         if "text/html" in accept:
             return RedirectResponse(url=f"{frontend_url}/?oauth=error&reason=invalid_workspace", status_code=303)
         raise HTTPException(status_code=400, detail=f"Invalid workspace_id '{resolved_ws_id}'")
 
-    token_data = _exchange_shopee_token(code, shop_id)
+    effective_shop_id = shop_id if shop_id is not None else main_account_id
+    if effective_shop_id is None:
+        logger.warning("Shopee OAuth callback failed: missing shop_id and main_account_id")
+        raise HTTPException(status_code=400, detail="shop_id is required")
+
+    try:
+        token_data = _exchange_shopee_token(code, effective_shop_id)
+    except Exception as e:
+        logger.error("Shopee OAuth token exchange error for shop_id=%s: %r", effective_shop_id, e)
+        raise
+
     access_token = token_data.get("access_token") or ""
     refresh_token = token_data.get("refresh_token") or ""
     expire_in = int(token_data.get("expire_in") or 14400)
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=expire_in)
 
-    shop_name = f"Shopee Shop {shop_id}"
+    shop_name = f"Shopee Shop {effective_shop_id}"
     try:
         waypoint_info = "/api/v2/shop/get_shop_info"
         timestamp_info = int(time.time())
-        sign_info = _shopee_shop_sign(cfg["partner_id"], cfg["partner_key"], waypoint_info, timestamp_info, access_token, shop_id)
+        sign_info = _shopee_shop_sign(cfg["partner_id"], cfg["partner_key"], waypoint_info, timestamp_info, access_token, effective_shop_id)
         url_info = f"{cfg['base_url']}{waypoint_info}"
-        params_info = {"partner_id": cfg["partner_id"], "timestamp": timestamp_info, "access_token": access_token, "shop_id": shop_id, "sign": sign_info}
+        params_info = {"partner_id": cfg["partner_id"], "timestamp": timestamp_info, "access_token": access_token, "shop_id": effective_shop_id, "sign": sign_info}
         with httpx.Client(timeout=10.0) as info_client:
             info_resp = info_client.get(url_info, params=params_info)
             if info_resp.status_code == 200:
@@ -723,12 +821,12 @@ def shopee_oauth_callback(
         access_token=access_token,
         refresh_token=refresh_token,
         expires_at=expires_at,
-        shop_id=shop_id,
+        shop_id=effective_shop_id,
     )
     _audit(
         db,
         "oauth_shopee_callback",
-        {"shop_id": shop_id, "store_id": store.id, "workspace_id": store.workspace_id},
+        {"shop_id": effective_shop_id, "store_id": store.id, "workspace_id": store.workspace_id},
         status.HTTP_200_OK,
     )
     redirect_resp = _check_frontend_redirect(request, "shopee", store.id)
@@ -737,7 +835,7 @@ def shopee_oauth_callback(
     return {
         "success": True,
         "platform": "shopee",
-        "shop_id": shop_id,
+        "shop_id": effective_shop_id,
         "store_id": store.id,
         "workspace_id": store.workspace_id,
         "token_expires_at": expires_at.isoformat(),

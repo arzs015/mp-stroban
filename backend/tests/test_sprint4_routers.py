@@ -19,7 +19,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.database import get_db
 from app.main import app
-from app.models import Base, MarketplaceStore, Workspace, ProductSKU, AdCampaignDaily, User
+from app.models import Base, MarketplaceStore, Workspace, ProductSKU, AdCampaignDaily, User, hash_password
 from app.auth_router import create_session_token
 from app.utils import decrypt_token, encrypt_token
 
@@ -355,6 +355,21 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
     db.commit()
     db.refresh(ws)
     ws_id = ws.id
+    ph, salt = hash_password("password")
+    user = User(
+        workspace_id=ws_id,
+        email=f"s8_{uuid.uuid4()}@example.test",
+        full_name="Sprint 8 Tester",
+        role="owner",
+        password_hash=ph,
+        password_salt=salt,
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    token = create_session_token(str(user.id), str(ws_id), user.role)
+    headers = {"Authorization": f"Bearer {token}"}
     db.close()
 
     # 1. Test Shopee OAuth callback fetching real shop name via get_shop_info
@@ -500,7 +515,7 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
 
     # 3. Test Dashboard Summary Endpoint
     # Test all-stores in workspace
-    r_sum = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "period": "month"})
+    r_sum = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "period": "month"}, headers=headers)
     assert r_sum.status_code == 200
     d_all = r_sum.json()
     assert d_all["gmv"] == 800000.0
@@ -510,7 +525,7 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
     assert len(d_all["series"]) >= 1
 
     # Test filtered by store_id
-    r_store = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "store_id": store_id_shopee, "period": "day"})
+    r_store = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "store_id": store_id_shopee, "period": "day"}, headers=headers)
     assert r_store.status_code == 200
     d_store = r_store.json()
     assert d_store["gmv"] == 300000.0
@@ -522,7 +537,7 @@ def test_sprint8_features_and_dashboard_summary(monkeypatch):
     # Test custom period and date bounds
     start_str = (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
     end_str = (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
-    r_cust = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "period": "custom", "start_date": start_str, "end_date": end_str})
+    r_cust = client.get("/api/v1/dashboard/summary", params={"workspace_id": ws_id, "period": "custom", "start_date": start_str, "end_date": end_str}, headers=headers)
     assert r_cust.status_code == 200
     assert r_cust.json()["total_orders"] == 2
 
@@ -1166,7 +1181,18 @@ def test_oauth_authorize_urls_endpoint(monkeypatch):
         assert data_shopee["platform"] == "shopee"
         assert data_shopee["env"] == "sandbox"
         assert "authorize_url" in data_shopee
-        assert ws_id in data_shopee["authorize_url"]
+        
+        import app.oauth_router as oauth_mod
+        import urllib.parse
+        auth_url_parsed = urllib.parse.urlparse(data_shopee["authorize_url"])
+        auth_qs = urllib.parse.parse_qs(auth_url_parsed.query)
+        redirect_param = auth_qs.get("redirect", [""])[0]
+        redirect_parsed = urllib.parse.urlparse(redirect_param)
+        redirect_qs = urllib.parse.parse_qs(redirect_parsed.query)
+        state_param = redirect_qs.get("state", [""])[0]
+        assert state_param.startswith("str_shp_")
+        assert oauth_mod._verify_shopee_state(state_param) == ws_id
+
         assert "123456" in data_shopee["authorize_url"]
         assert "SECRET_SHOPEE_KEY_MUST_NOT_LEAK" not in data_shopee["authorize_url"]
         assert "SECRET_SHOPEE_KEY_MUST_NOT_LEAK" not in str(data_shopee)
@@ -1271,5 +1297,13 @@ def test_oauth_callback_with_state_owner_workspace_id(monkeypatch):
     assert store.workspace_id == owner_ws_id
     db.close()
 
+
+def test_shopee_callback_rejects_fake_state():
+    """Pastikan callback Shopee menolak state palsu/tidak valid dengan status 400."""
+    res = client.get(
+        "/api/v1/oauth/shopee/callback",
+        params={"code": "code-fake", "shop_id": 123456, "state": "str_shp_fakePayload.fakeSig"},
+    )
+    assert res.status_code == 400
 
 
