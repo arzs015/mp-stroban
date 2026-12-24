@@ -35,8 +35,11 @@ from .models import (
     Order,
     OrderItem,
     ProductSKU,
+    ReturnRefund,
     SettlementFeeLine,
+    User,
 )
+from .auth_router import get_current_user
 from .oauth_router import (
     _refresh_shopee_token,
     _refresh_tiktok_token,
@@ -1124,23 +1127,39 @@ def get_sync_status() -> Dict[str, Any]:
 def delete_store(
     store_id: str,
     workspace_id: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Hapus / putuskan koneksi toko OAuth dan data terkait (orders, products, approvals, ads) secara aman."""
+    """Hapus / putuskan koneksi toko OAuth dan data terkait (orders, items, returns, products, approvals, ads) secara aman dengan validasi workspace ketat."""
     store = db.query(MarketplaceStore).filter(MarketplaceStore.id == store_id).first()
-    if store is None or (workspace_id and store.workspace_id != workspace_id):
+    if store is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="store not found")
-    
-    db.query(ProductSKU).filter(ProductSKU.store_id == store_id).delete(synchronize_session=False)
-    db.query(Order).filter(Order.store_id == store_id).delete(synchronize_session=False)
-    db.query(ApprovalAction).filter(ApprovalAction.store_id == store_id).delete(synchronize_session=False)
-    db.query(AdCampaignDaily).filter(AdCampaignDaily.store_id == store_id).delete(synchronize_session=False)
-    db.query(SettlementFeeLine).filter(SettlementFeeLine.store_id == store_id).delete(synchronize_session=False)
-    db.query(AffiliateCommission).filter(AffiliateCommission.store_id == store_id).delete(synchronize_session=False)
 
-    db.delete(store)
-    db.commit()
-    logger.info("store deleted store_id=%s workspace_id=%s", store_id, workspace_id)
+    effective_ws_id = str(current_user.workspace_id) if current_user and current_user.workspace_id else workspace_id
+    if effective_ws_id and str(store.workspace_id) != str(effective_ws_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="forbidden: store belongs to another workspace")
+
+    try:
+        order_ids = [o.id for o in db.query(Order.id).filter(Order.store_id == store_id).all()]
+        if order_ids:
+            db.query(OrderItem).filter(OrderItem.order_id.in_(order_ids)).delete(synchronize_session=False)
+            db.query(ReturnRefund).filter(ReturnRefund.order_id.in_(order_ids)).delete(synchronize_session=False)
+
+        db.query(Order).filter(Order.store_id == store_id).delete(synchronize_session=False)
+        db.query(ProductSKU).filter(ProductSKU.store_id == store_id).delete(synchronize_session=False)
+        db.query(ApprovalAction).filter(ApprovalAction.store_id == store_id).delete(synchronize_session=False)
+        db.query(AdCampaignDaily).filter(AdCampaignDaily.store_id == store_id).delete(synchronize_session=False)
+        db.query(SettlementFeeLine).filter(SettlementFeeLine.store_id == store_id).delete(synchronize_session=False)
+        db.query(AffiliateCommission).filter(AffiliateCommission.store_id == store_id).delete(synchronize_session=False)
+
+        db.delete(store)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error("Failed to delete store_id=%s: %r", store_id, e)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"failed to delete store: {e}")
+
+    logger.info("store deleted store_id=%s workspace_id=%s", store_id, store.workspace_id)
     return {"success": True, "store_id": store_id}
 
 

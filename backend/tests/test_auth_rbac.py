@@ -59,6 +59,8 @@ def test_rbac_login_owner_and_reviewer_from_users_table():
     )
     db.add_all([owner_user, rev_user])
     db.commit()
+    ws_owner_id_str = str(ws_owner.id)
+    ws_reviewer_id_str = str(ws_reviewer.id)
     db.close()
 
     # Login Owner
@@ -66,7 +68,7 @@ def test_rbac_login_owner_and_reviewer_from_users_table():
     assert r_owner.status_code == 200, r_owner.text
     d_owner = r_owner.json()
     assert d_owner["role"] == "owner"
-    assert d_owner["workspace_id"] == str(ws_owner.id)
+    assert d_owner["workspace_id"] == ws_owner_id_str
     assert "token" in d_owner
 
     # Login Reviewer
@@ -74,7 +76,7 @@ def test_rbac_login_owner_and_reviewer_from_users_table():
     assert r_rev.status_code == 200, r_rev.text
     d_rev = r_rev.json()
     assert d_rev["role"] == "reviewer"
-    assert d_rev["workspace_id"] == str(ws_reviewer.id)
+    assert d_rev["workspace_id"] == ws_reviewer_id_str
     assert d_rev["workspace_id"] != d_owner["workspace_id"]
 
 def test_rbac_staff_cannot_create_user_forbidden():

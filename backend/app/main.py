@@ -1,3 +1,4 @@
+from app.diagnostics.router import router as diagnostics_router
 import os
 import sys
 from pathlib import Path
@@ -193,3 +194,7 @@ app.include_router(sync_router)
 app.include_router(assistant_router)
 app.include_router(mcp_router)
 app.include_router(products_router)
+
+app.include_router(diagnostics_router)
+
+app.include_router(diagnostics_router)

@@ -43,18 +43,9 @@ def _num(value: Any) -> float:
 def _stores_query(db: Session, workspace_id: Optional[str], store_id: Optional[str]):
     query = db.query(MarketplaceStore)
     if workspace_id:
-        # Konversi workspace_id ke string atau objek UUID jika diperlukan, atau bandingkan dengan cast/string representation
-        try:
-            uuid_obj = uuid.UUID(str(workspace_id))
-            query = query.filter((MarketplaceStore.workspace_id == workspace_id) | (MarketplaceStore.workspace_id == uuid_obj))
-        except ValueError:
-            query = query.filter(MarketplaceStore.workspace_id == workspace_id)
+        query = query.filter(MarketplaceStore.workspace_id == str(workspace_id))
     if store_id:
-        try:
-            store_uuid_obj = uuid.UUID(str(store_id))
-            query = query.filter((MarketplaceStore.id == store_id) | (MarketplaceStore.id == store_uuid_obj))
-        except ValueError:
-            query = query.filter(MarketplaceStore.id == store_id)
+        query = query.filter(MarketplaceStore.id == str(store_id))
     return query.all()
 
 
